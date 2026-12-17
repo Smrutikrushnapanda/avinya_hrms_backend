@@ -123,6 +123,76 @@ export class Attendance {
   @Column({ name: 'out_device_info', nullable: true })
   outDeviceInfo: string;
 
+  @Column({
+    name: 'in_verification_method',
+    type: 'varchar',
+    length: 40,
+    nullable: true,
+  })
+  inVerificationMethod?: string | null;
+
+  @Column({
+    name: 'in_verification_status',
+    type: 'varchar',
+    length: 30,
+    nullable: true,
+  })
+  inVerificationStatus?: string | null;
+
+  @Column({ name: 'in_verified_at', type: 'timestamptz', nullable: true })
+  inVerifiedAt?: Date | null;
+
+  @Column({
+    name: 'in_credential_reference',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  inCredentialReference?: string | null;
+
+  @Column({
+    name: 'in_fallback_reason',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  inFallbackReason?: string | null;
+
+  @Column({
+    name: 'out_verification_method',
+    type: 'varchar',
+    length: 40,
+    nullable: true,
+  })
+  outVerificationMethod?: string | null;
+
+  @Column({
+    name: 'out_verification_status',
+    type: 'varchar',
+    length: 30,
+    nullable: true,
+  })
+  outVerificationStatus?: string | null;
+
+  @Column({ name: 'out_verified_at', type: 'timestamptz', nullable: true })
+  outVerifiedAt?: Date | null;
+
+  @Column({
+    name: 'out_credential_reference',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  outCredentialReference?: string | null;
+
+  @Column({
+    name: 'out_fallback_reason',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  outFallbackReason?: string | null;
+
   @Column({ name: 'anomaly_flag', default: false })
   anomalyFlag: boolean;
 

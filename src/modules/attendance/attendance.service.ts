@@ -25,6 +25,14 @@ import {
   Branch,
   AttendanceShift,
 } from './entities';
+import type {
+  AttendanceVerificationMethod,
+  AttendanceVerificationStatus,
+} from './entities';
+import {
+  AttendanceVerificationService,
+  AuthenticatedAttendanceActor,
+} from './attendance-verification.service';
 import {
   CreateAttendanceLogDto,
   BypassAttendanceLogDto,
@@ -126,6 +134,7 @@ export class AttendanceService {
     private readonly leaveService: LeaveService,
     private readonly attendanceCalculation: AttendanceCalculationService,
     private readonly timezoneService: OrganizationTimezoneService,
+    private readonly verificationService: AttendanceVerificationService,
   ) {}
 
   async findEmployeeByUserAndOrg(userId: string, organizationId: string) {
@@ -368,6 +377,10 @@ export class AttendanceService {
   async logAttendance(
     dto: CreateAttendanceLogDto,
     photoFile?: Express.Multer.File,
+    authContext?: {
+      actor?: AuthenticatedAttendanceActor;
+      sessionFingerprint?: string;
+    },
   ): Promise<{
     status: 'success' | 'anomaly';
     data: AttendanceLog;
@@ -444,9 +457,16 @@ export class AttendanceService {
       attendanceDate,
     );
 
-    // 1️⃣ Determine punch type (with pessimistic lock to prevent race conditions)
+    // 1️⃣ Determine punch type and validate biometric/WebAuthn verification
+    // atomically inside the locked transaction to prevent race conditions and
+    // cross-action proof replay (Punch In proof cannot be used for Punch Out).
     let type: 'check-in' | 'check-out' | 'break-start' | 'break-end' =
       'check-in';
+    let verificationMethod: AttendanceVerificationMethod = 'NOT_REQUIRED';
+    let verificationStatus: AttendanceVerificationStatus = 'NOT_REQUIRED';
+    let verifiedAt: Date | null = null;
+    let credentialReference: string | null = null;
+    let verificationFallbackReason: string | null = null;
 
     await this.dataSource.transaction(async (manager) => {
       const existingLogs = await manager.find(AttendanceLog, {
@@ -461,12 +481,6 @@ export class AttendanceService {
       });
 
       if (existingLogs.length > 0) {
-        // Only check-in/check-out logs determine the alternation.
-        // Break-start/break-end logs are managed by the separate
-        // toggleBreakStatus endpoint — skip them here. Anomalous logs are
-        // rejected attempts, not real punches, so they don't count either —
-        // otherwise a rejected check-in would flip the next real attempt to
-        // check-out even though the employee never actually got checked in.
         let lastNonBreak: string | undefined;
         for (let i = existingLogs.length - 1; i >= 0; i--) {
           const log = existingLogs[i];
@@ -480,6 +494,88 @@ export class AttendanceService {
         }
         if (lastNonBreak) {
           type = lastNonBreak === 'check-in' ? 'check-out' : 'check-in';
+        }
+      }
+
+      const resolvedPunchType = type as 'check-in' | 'check-out';
+      const isCheckin = resolvedPunchType === 'check-in';
+      const punchTypeValidationEnabled = isCheckin
+        ? settings.enableCheckinValidation
+        : settings.enableCheckoutValidation;
+      const biometricPolicyEnabledForAction =
+        Boolean(settings.enableBiometricVerification) &&
+        Boolean(
+          isCheckin
+            ? settings.requireBiometricOnCheckin
+            : settings.requireBiometricOnCheckout,
+        );
+
+      if (dto.verificationProofToken) {
+        const consumed = await this.verificationService.consumeProofToken(
+          manager,
+          {
+            token: dto.verificationProofToken,
+            userId,
+            organizationId,
+            sessionFingerprint: authContext?.sessionFingerprint,
+            expectedAction: resolvedPunchType,
+          },
+        );
+        verificationMethod = consumed.verificationMethod;
+        verificationStatus = 'VERIFIED';
+        verifiedAt = consumed.verifiedAt;
+        credentialReference = consumed.credentialId;
+        verificationFallbackReason = null;
+      } else if (!biometricPolicyEnabledForAction) {
+        verificationMethod = settings.enableFaceValidation
+          ? 'SELFIE_ONLY'
+          : 'NOT_REQUIRED';
+        verificationStatus = 'NOT_REQUIRED';
+        verificationFallbackReason = 'POLICY_DISABLED';
+      } else if (!punchTypeValidationEnabled) {
+        verificationMethod = 'NOT_REQUIRED';
+        verificationStatus = 'NOT_REQUIRED';
+        verificationFallbackReason = 'POLICY_EXCEPTION';
+      } else if (dto.fallbackProofToken) {
+        const consumedFallback =
+          await this.verificationService.consumeFallbackProofToken(manager, {
+            token: dto.fallbackProofToken,
+            userId,
+            organizationId,
+            sessionFingerprint: authContext?.sessionFingerprint,
+            expectedAction: resolvedPunchType,
+          });
+        if (!photoFile) {
+          throw new BadRequestException(
+            'A selfie photo is required when falling back from biometric verification.',
+          );
+        }
+        verificationMethod = 'SELFIE_ONLY';
+        verificationStatus = 'FALLBACK_SELFIE';
+        verifiedAt = null;
+        credentialReference = null;
+        verificationFallbackReason = consumedFallback.fallbackReason;
+      } else {
+        const activeException =
+          await this.verificationService.getActiveBiometricException(
+            organizationId,
+            userId,
+          );
+        if (activeException) {
+          if (settings.enableFaceValidation && !photoFile) {
+            throw new BadRequestException(
+              'A selfie photo is required to complete HR-exempt attendance.',
+            );
+          }
+          verificationMethod = photoFile ? 'SELFIE_ONLY' : 'NOT_REQUIRED';
+          verificationStatus = 'FALLBACK_SELFIE';
+          verifiedAt = null;
+          credentialReference = activeException.id;
+          verificationFallbackReason = 'HR_AUTHORIZED_EXCEPTION';
+        } else {
+          throw new ForbiddenException(
+            'Biometric or server-authorized fallback proof is required before punching.',
+          );
         }
       }
     });
@@ -620,6 +716,11 @@ export class AttendanceService {
         ? { id: dto.biometricDeviceId }
         : undefined,
       deviceInfo: dto.deviceInfo,
+      verificationMethod,
+      verificationStatus,
+      verifiedAt,
+      credentialReference,
+      verificationFallbackReason,
       faceMatchScore: match?.score,
       faceVerified: match?.verified,
       anomalyFlag,
@@ -743,7 +844,8 @@ export class AttendanceService {
             timeslipMissingType,
           );
 
-        // For photo/GPS data, use the actual punch logs (not timeslip-corrected)
+        // For photo/GPS/verification data, use the actual punch logs (not timeslip-corrected)
+        const punchInLog = punchLogs[0] ?? inLog;
         const punchOutLog =
           punchLogs.length > 1 ? punchLogs[punchLogs.length - 1] : null;
 
@@ -777,6 +879,11 @@ export class AttendanceService {
           inWifiSsid: inLog.wifiSsid,
           inWifiBssid: inLog.wifiBssid,
           inDeviceInfo: inLog.deviceInfo,
+          inVerificationMethod: punchInLog?.verificationMethod ?? null,
+          inVerificationStatus: punchInLog?.verificationStatus ?? null,
+          inVerifiedAt: punchInLog?.verifiedAt ?? null,
+          inCredentialReference: punchInLog?.credentialReference ?? null,
+          inFallbackReason: punchInLog?.verificationFallbackReason ?? null,
           outPhotoUrl:
             hasClockOut && punchOutLog?.photoUrl
               ? punchOutLog.photoUrl
@@ -789,6 +896,21 @@ export class AttendanceService {
           outWifiSsid: hasClockOut ? punchOutLog?.wifiSsid : undefined,
           outWifiBssid: hasClockOut ? punchOutLog?.wifiBssid : undefined,
           outDeviceInfo: hasClockOut ? punchOutLog?.deviceInfo : undefined,
+          outVerificationMethod: hasClockOut
+            ? (punchOutLog?.verificationMethod ?? null)
+            : null,
+          outVerificationStatus: hasClockOut
+            ? (punchOutLog?.verificationStatus ?? null)
+            : null,
+          outVerifiedAt: hasClockOut
+            ? (punchOutLog?.verifiedAt ?? null)
+            : null,
+          outCredentialReference: hasClockOut
+            ? (punchOutLog?.credentialReference ?? null)
+            : null,
+          outFallbackReason: hasClockOut
+            ? (punchOutLog?.verificationFallbackReason ?? null)
+            : null,
           anomalyFlag: false,
           anomalyReason: undefined,
           branch: branchId ? { id: branchId } : undefined,
@@ -1047,6 +1169,11 @@ export class AttendanceService {
         ? { id: dto.biometricDeviceId }
         : undefined,
       deviceInfo: dto.deviceInfo || `Bypass by ${actorId || 'admin'}${reason ? ` - ${reason}` : ''}`,
+      verificationMethod: 'NOT_REQUIRED',
+      verificationStatus: 'NOT_REQUIRED',
+      verifiedAt: null,
+      credentialReference: null,
+      verificationFallbackReason: 'ADMIN_BYPASS',
       faceMatchScore: match?.score,
       faceVerified: match?.verified,
       anomalyFlag,
@@ -1143,6 +1270,7 @@ export class AttendanceService {
             timeslipMissingType,
           );
 
+        const punchInLog = punchLogs[0] ?? inLog;
         const punchOutLog =
           punchLogs.length > 1 ? punchLogs[punchLogs.length - 1] : null;
 
@@ -1175,6 +1303,11 @@ export class AttendanceService {
           inWifiSsid: inLog.wifiSsid,
           inWifiBssid: inLog.wifiBssid,
           inDeviceInfo: inLog.deviceInfo,
+          inVerificationMethod: punchInLog?.verificationMethod ?? null,
+          inVerificationStatus: punchInLog?.verificationStatus ?? null,
+          inVerifiedAt: punchInLog?.verifiedAt ?? null,
+          inCredentialReference: punchInLog?.credentialReference ?? null,
+          inFallbackReason: punchInLog?.verificationFallbackReason ?? null,
           outPhotoUrl:
             hasClockOut && punchOutLog?.photoUrl
               ? punchOutLog.photoUrl
@@ -1187,6 +1320,21 @@ export class AttendanceService {
           outWifiSsid: hasClockOut ? punchOutLog?.wifiSsid : undefined,
           outWifiBssid: hasClockOut ? punchOutLog?.wifiBssid : undefined,
           outDeviceInfo: hasClockOut ? punchOutLog?.deviceInfo : undefined,
+          outVerificationMethod: hasClockOut
+            ? (punchOutLog?.verificationMethod ?? null)
+            : null,
+          outVerificationStatus: hasClockOut
+            ? (punchOutLog?.verificationStatus ?? null)
+            : null,
+          outVerifiedAt: hasClockOut
+            ? (punchOutLog?.verifiedAt ?? null)
+            : null,
+          outCredentialReference: hasClockOut
+            ? (punchOutLog?.credentialReference ?? null)
+            : null,
+          outFallbackReason: hasClockOut
+            ? (punchOutLog?.verificationFallbackReason ?? null)
+            : null,
           anomalyFlag: false,
           anomalyReason: undefined,
           branch: branchId ? { id: branchId } : undefined,
@@ -1417,6 +1565,15 @@ export class AttendanceService {
           outWifiSsid: att.outWifiSsid,
           outWifiBssid: att.outWifiBssid,
           outDeviceInfo: att.outDeviceInfo,
+
+          inVerificationMethod: att.inVerificationMethod ?? null,
+          inVerificationStatus: att.inVerificationStatus ?? null,
+          inVerifiedAt: att.inVerifiedAt ?? null,
+          inFallbackReason: att.inFallbackReason ?? null,
+          outVerificationMethod: att.outVerificationMethod ?? null,
+          outVerificationStatus: att.outVerificationStatus ?? null,
+          outVerifiedAt: att.outVerifiedAt ?? null,
+          outFallbackReason: att.outFallbackReason ?? null,
 
           anomalyFlag: att.anomalyFlag,
           anomalyReason: att.anomalyReason,
@@ -2110,6 +2267,12 @@ export class AttendanceService {
       inLocationAddress?: string;
       outLocationAddress?: string;
       workEndTime?: string;
+      inVerificationMethod?: string | null;
+      inVerificationStatus?: string | null;
+      inFallbackReason?: string | null;
+      outVerificationMethod?: string | null;
+      outVerificationStatus?: string | null;
+      outFallbackReason?: string | null;
     }[]
   > {
     const monthlyTz =
@@ -2250,6 +2413,12 @@ export class AttendanceService {
       inLocationAddress?: string;
       outLocationAddress?: string;
       workEndTime?: string;
+      inVerificationMethod?: string | null;
+      inVerificationStatus?: string | null;
+      inFallbackReason?: string | null;
+      outVerificationMethod?: string | null;
+      outVerificationStatus?: string | null;
+      outFallbackReason?: string | null;
     }[] = [];
 
     for (let d = new Date(fromDate); d <= toDate; d.setDate(d.getDate() + 1)) {
@@ -2306,6 +2475,12 @@ export class AttendanceService {
         anomalyReason: attendanceEntry?.anomalyReason,
         inLocationAddress: attendanceEntry?.inLocationAddress,
         outLocationAddress: attendanceEntry?.outLocationAddress,
+        inVerificationMethod: attendanceEntry?.inVerificationMethod ?? null,
+        inVerificationStatus: attendanceEntry?.inVerificationStatus ?? null,
+        inFallbackReason: attendanceEntry?.inFallbackReason ?? null,
+        outVerificationMethod: attendanceEntry?.outVerificationMethod ?? null,
+        outVerificationStatus: attendanceEntry?.outVerificationStatus ?? null,
+        outFallbackReason: attendanceEntry?.outFallbackReason ?? null,
         // Configured office end time (shift → branch → org settings) used by
         // clients to derive overtime: max(0, punchOut - workEndTime).
         workEndTime: shiftConfig?.workEndTime,
@@ -3079,6 +3254,7 @@ export class AttendanceService {
         );
 
         const inLog = sortedLogs[0]; // first log of any type for photo/GPS data
+        const punchInLog = punchLogs[0] ?? inLog;
         const punchOutLog =
           punchLogs.length > 1 ? punchLogs[punchLogs.length - 1] : null;
         const tripLog = [...sortedLogs].reverse().find((l) => l.officeTripId);
@@ -3151,6 +3327,11 @@ export class AttendanceService {
           inWifiSsid: inLog.wifiSsid,
           inWifiBssid: inLog.wifiBssid,
           inDeviceInfo: inLog.deviceInfo,
+          inVerificationMethod: punchInLog?.verificationMethod ?? null,
+          inVerificationStatus: punchInLog?.verificationStatus ?? null,
+          inVerifiedAt: punchInLog?.verifiedAt ?? null,
+          inCredentialReference: punchInLog?.credentialReference ?? null,
+          inFallbackReason: punchInLog?.verificationFallbackReason ?? null,
           outPhotoUrl: punchOutLog?.photoUrl,
           outLatitude: punchOutLog?.latitude,
           outLongitude: punchOutLog?.longitude,
@@ -3158,6 +3339,21 @@ export class AttendanceService {
           outWifiSsid: punchOutLog?.wifiSsid,
           outWifiBssid: punchOutLog?.wifiBssid,
           outDeviceInfo: punchOutLog?.deviceInfo,
+          outVerificationMethod: hasClockOut
+            ? (punchOutLog?.verificationMethod ?? null)
+            : null,
+          outVerificationStatus: hasClockOut
+            ? (punchOutLog?.verificationStatus ?? null)
+            : null,
+          outVerifiedAt: hasClockOut
+            ? (punchOutLog?.verifiedAt ?? null)
+            : null,
+          outCredentialReference: hasClockOut
+            ? (punchOutLog?.credentialReference ?? null)
+            : null,
+          outFallbackReason: hasClockOut
+            ? (punchOutLog?.verificationFallbackReason ?? null)
+            : null,
           officeTripId: tripLog?.officeTripId ?? null,
           tripType: tripLog?.tripType ?? null,
         });
@@ -3201,6 +3397,11 @@ export class AttendanceService {
           inWifiSsid: baseData.inWifiSsid,
           inWifiBssid: baseData.inWifiBssid,
           inDeviceInfo: baseData.inDeviceInfo,
+          inVerificationMethod: baseData.inVerificationMethod,
+          inVerificationStatus: baseData.inVerificationStatus,
+          inVerifiedAt: baseData.inVerifiedAt,
+          inCredentialReference: baseData.inCredentialReference,
+          inFallbackReason: baseData.inFallbackReason,
           outPhotoUrl: baseData.outPhotoUrl,
           outLatitude: baseData.outLatitude,
           outLongitude: baseData.outLongitude,
@@ -3208,6 +3409,11 @@ export class AttendanceService {
           outWifiSsid: baseData.outWifiSsid,
           outWifiBssid: baseData.outWifiBssid,
           outDeviceInfo: baseData.outDeviceInfo,
+          outVerificationMethod: baseData.outVerificationMethod,
+          outVerificationStatus: baseData.outVerificationStatus,
+          outVerifiedAt: baseData.outVerifiedAt,
+          outCredentialReference: baseData.outCredentialReference,
+          outFallbackReason: baseData.outFallbackReason,
           anomalyFlag: baseData.anomalyFlag ?? false,
           anomalyReason: baseData.anomalyReason,
           officeTripId: baseData.officeTripId,
@@ -3228,6 +3434,11 @@ export class AttendanceService {
             'in_wifi_ssid',
             'in_wifi_bssid',
             'in_device_info',
+            'in_verification_method',
+            'in_verification_status',
+            'in_verified_at',
+            'in_credential_reference',
+            'in_fallback_reason',
             'out_photo_url',
             'out_latitude',
             'out_longitude',
@@ -3235,6 +3446,11 @@ export class AttendanceService {
             'out_wifi_ssid',
             'out_wifi_bssid',
             'out_device_info',
+            'out_verification_method',
+            'out_verification_status',
+            'out_verified_at',
+            'out_credential_reference',
+            'out_fallback_reason',
             'anomaly_flag',
             'anomaly_reason',
             'office_trip_id',
@@ -3465,6 +3681,12 @@ export class AttendanceService {
         inTime: formatTime(entry.inTime),
         outTime: formatTime(entry.outTime),
         workingHours: Math.round(workingHours * 100) / 100,
+        inVerificationMethod: entry.inVerificationMethod ?? null,
+        inVerificationStatus: entry.inVerificationStatus ?? null,
+        inFallbackReason: entry.inFallbackReason ?? null,
+        outVerificationMethod: entry.outVerificationMethod ?? null,
+        outVerificationStatus: entry.outVerificationStatus ?? null,
+        outFallbackReason: entry.outFallbackReason ?? null,
         isHoliday: holidaySet.has(entry.attendanceDate),
         isSunday: !isWorkingDayForBranch(
           new Date(entry.attendanceDate),
@@ -3898,6 +4120,10 @@ export class AttendanceService {
         enableFaceValidation: true,
         enableCheckinValidation: true,
         enableCheckoutValidation: true,
+        enableBiometricVerification: false,
+        requireBiometricOnCheckin: false,
+        requireBiometricOnCheckout: false,
+        allowSelfieFallbackOnBiometricUnavailable: true,
         halfDayCutoffTime: '14:00:00',
         workingDays: [1, 2, 3, 4, 5, 6],
         weekdayOffRules: {},

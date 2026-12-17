@@ -80,6 +80,41 @@ export class AttendanceLog {
   @Column({ name: 'device_info', nullable: true })
   deviceInfo: string;
 
+  @Column({
+    name: 'verification_method',
+    type: 'varchar',
+    length: 40,
+    nullable: true,
+  })
+  verificationMethod?: string | null;
+
+  @Column({
+    name: 'verification_status',
+    type: 'varchar',
+    length: 30,
+    nullable: true,
+  })
+  verificationStatus?: string | null;
+
+  @Column({ name: 'verified_at', type: 'timestamptz', nullable: true })
+  verifiedAt?: Date | null;
+
+  @Column({
+    name: 'credential_reference',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  credentialReference?: string | null;
+
+  @Column({
+    name: 'verification_fallback_reason',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  verificationFallbackReason?: string | null;
+
   @Column({ name: 'anomaly_flag', default: false })
   anomalyFlag: boolean;
 

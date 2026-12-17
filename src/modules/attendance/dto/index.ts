@@ -8,3 +8,4 @@ export * from './branch.dto';
 export * from './shift.dto';
 export * from './holiday.dto';
 export * from './upload-attendance-photo.dto';
+export * from './attendance-verification.dto';

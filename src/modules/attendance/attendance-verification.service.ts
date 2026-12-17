@@ -1,0 +1,1593 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { EntityManager, Repository } from 'typeorm';
+import * as crypto from 'crypto';
+import * as bcrypt from 'bcrypt';
+import type { Request } from 'express';
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+} from '@simplewebauthn/server';
+import type {
+  AuthenticationResponseJSON,
+  AuthenticatorTransport,
+  RegistrationResponseJSON,
+  VerifiedAuthenticationResponse,
+  VerifiedRegistrationResponse,
+} from '@simplewebauthn/server';
+import {
+  AttendanceAuthCredential,
+  AttendanceBiometricException,
+  AttendanceSettings,
+  AttendanceVerificationChallenge,
+} from './entities';
+import { User } from '../auth-core/entities/user.entity';
+import {
+  ALLOWED_CLIENT_FALLBACK_REASONS,
+  type AttendanceVerificationAction,
+  type AttendanceVerificationFallbackReason,
+  type AttendanceVerificationMethod,
+  type AttendanceVerificationPurpose,
+} from './entities';
+import { verifyAndroidKeyAttestation } from './android-key-attestation.util';
+
+interface RawChallengeRow {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  session_fingerprint: string;
+  purpose: AttendanceVerificationPurpose;
+  action: AttendanceVerificationAction;
+  challenge: string;
+  expires_at: string | Date;
+  consumed_at: string | Date | null;
+  verified_at: string | Date | null;
+  verification_method: AttendanceVerificationMethod | null;
+  credential_id: string | null;
+  proof_token_hash: string | null;
+  proof_expires_at: string | Date | null;
+  proof_consumed_at: string | Date | null;
+  created_at: string | Date;
+}
+
+export interface AuthenticatedAttendanceActor {
+  userId: string;
+  organizationId: string;
+  email?: string;
+  userName?: string;
+  firstName?: string;
+  lastName?: string;
+  roles?: Array<{ roleName: string }>;
+}
+
+export interface VerificationProofConsumptionResult {
+  verificationMethod: AttendanceVerificationMethod;
+  verifiedAt: Date;
+  credentialId: string | null;
+}
+
+const CHALLENGE_TTL_MS = 2 * 60 * 1000;
+const PROOF_TTL_MS = 3 * 60 * 1000;
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://avinyahrms.duckdns.org',
+  'https://avinya-hrms.vercel.app',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+];
+
+@Injectable()
+export class AttendanceVerificationService {
+  private readonly logger = new Logger(AttendanceVerificationService.name);
+
+  constructor(
+    @InjectRepository(AttendanceAuthCredential)
+    private readonly credentialRepo: Repository<AttendanceAuthCredential>,
+    @InjectRepository(AttendanceVerificationChallenge)
+    private readonly challengeRepo: Repository<AttendanceVerificationChallenge>,
+    @InjectRepository(AttendanceSettings)
+    private readonly settingsRepo: Repository<AttendanceSettings>,
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
+    @InjectRepository(AttendanceBiometricException)
+    private readonly exceptionRepo: Repository<AttendanceBiometricException>,
+  ) {}
+
+  /**
+   * Computes a SHA-256 session fingerprint from the caller's JWT token so
+   * challenges and verification proofs are strictly bound to the active session.
+   */
+  extractSessionFingerprint(
+    req?: Request,
+    actor?: AuthenticatedAttendanceActor,
+  ): string {
+    const authHeader: unknown = req?.headers?.authorization;
+    const rawCookies: unknown = (req as { cookies?: unknown } | undefined)
+      ?.cookies;
+    const cookieToken: unknown =
+      rawCookies && typeof rawCookies === 'object'
+        ? (rawCookies as Record<string, unknown>).token
+        : undefined;
+    let rawToken: string | undefined;
+    if (
+      typeof authHeader === 'string' &&
+      authHeader.toLowerCase().startsWith('bearer ')
+    ) {
+      rawToken = authHeader.slice(7).trim();
+    } else if (typeof cookieToken === 'string' && cookieToken.length > 0) {
+      rawToken = cookieToken;
+    }
+
+    if (rawToken) {
+      return crypto.createHash('sha256').update(rawToken).digest('hex');
+    }
+
+    if (actor?.userId && actor?.organizationId) {
+      return crypto
+        .createHash('sha256')
+        .update(`session-fallback:${actor.organizationId}:${actor.userId}`)
+        .digest('hex');
+    }
+
+    throw new UnauthorizedException('Authenticated session context is missing');
+  }
+
+  private getAllowedOrigins(): Set<string> {
+    const extra = (process.env.WEBAUTHN_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return new Set([...DEFAULT_ALLOWED_ORIGINS, ...extra]);
+  }
+
+  resolveWebAuthnRpAndOrigin(req?: Request): {
+    origin: string;
+    rpID: string;
+    rpName: string;
+  } {
+    const originHeader: unknown = req?.headers?.origin;
+    const origin =
+      typeof originHeader === 'string'
+        ? originHeader
+        : Array.isArray(originHeader) && typeof originHeader[0] === 'string'
+          ? originHeader[0]
+          : undefined;
+
+    if (!origin) {
+      throw new BadRequestException(
+        'Missing Origin header for WebAuthn verification',
+      );
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new BadRequestException('Invalid Origin header for WebAuthn');
+    }
+
+    const isLocalhost =
+      parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol !== 'https:' && !isLocalhost) {
+      throw new ForbiddenException('WebAuthn requires a secure HTTPS origin');
+    }
+
+    const allowedOrigins = this.getAllowedOrigins();
+    if (!allowedOrigins.has(origin)) {
+      throw new ForbiddenException(
+        `Origin "${origin}" is not permitted for WebAuthn`,
+      );
+    }
+
+    const configuredRpId = (process.env.WEBAUTHN_RP_ID || '').trim();
+    let rpID = parsed.hostname;
+    if (configuredRpId) {
+      const validDomainMatch =
+        parsed.hostname === configuredRpId ||
+        parsed.hostname.endsWith(`.${configuredRpId}`);
+      if (validDomainMatch) {
+        rpID = configuredRpId;
+      }
+    }
+
+    return {
+      origin,
+      rpID,
+      rpName: (process.env.WEBAUTHN_RP_NAME || 'Avinya HRMS').trim(),
+    };
+  }
+
+  private resolveOptionalRpId(req?: Request): string | null {
+    const originHeader: unknown = req?.headers?.origin;
+    const hasOrigin =
+      (typeof originHeader === 'string' && originHeader.trim().length > 0) ||
+      (Array.isArray(originHeader) && typeof originHeader[0] === 'string');
+    if (!hasOrigin) {
+      return null;
+    }
+    return this.resolveWebAuthnRpAndOrigin(req).rpID;
+  }
+
+  private assertAdminOrHrActor(actor: AuthenticatedAttendanceActor): void {
+    const roles = (actor.roles || []).map((r) =>
+      String(r?.roleName || '').toUpperCase(),
+    );
+    const allowed = roles.some((role) =>
+      ['ADMIN', 'HR', 'ORG_ADMIN', 'SUPERADMIN', 'SUPER_ADMIN'].includes(role),
+    );
+    if (!allowed) {
+      throw new ForbiddenException(
+        'Only HR or Admin users can manage biometric attendance exceptions',
+      );
+    }
+  }
+
+  async getActiveBiometricException(
+    organizationId: string,
+    userId: string,
+  ): Promise<AttendanceBiometricException | null> {
+    const now = new Date();
+    const row = await this.exceptionRepo.findOne({
+      where: {
+        organizationId,
+        userId,
+        isActive: true,
+      },
+      order: { createdAt: 'DESC' },
+    });
+    if (!row) {
+      return null;
+    }
+    if (row.expiresAt && row.expiresAt <= now) {
+      return null;
+    }
+    return row;
+  }
+
+  async getVerificationStatus(
+    actor: AuthenticatedAttendanceActor,
+    req?: Request,
+  ) {
+    const settings = await this.settingsRepo.findOne({
+      where: { organizationId: actor.organizationId },
+    });
+
+    const currentRpId = this.resolveOptionalRpId(req);
+
+    const credentials = await this.credentialRepo.find({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        isRevoked: false,
+      },
+      order: { createdAt: 'DESC' },
+    });
+
+    const webauthnCredsAll = credentials
+      .filter((c) => c.credentialType === 'WEBAUTHN')
+      .map((c) => {
+        const isUsableOnCurrentRpId = currentRpId
+          ? c.rpId === currentRpId
+          : true;
+        return {
+          id: c.id,
+          credentialId: c.credentialId,
+          deviceLabel: c.deviceLabel,
+          deviceType: c.deviceType,
+          backedUp: c.backedUp,
+          isSyncedPasskey: Boolean(c.backedUp),
+          rpId: c.rpId,
+          isUsableOnCurrentRpId,
+          createdAt: c.createdAt,
+          lastUsedAt: c.lastUsedAt,
+        };
+      });
+
+    const usableWebauthnCreds = webauthnCredsAll.filter(
+      (c) => c.isUsableOnCurrentRpId,
+    );
+
+    const nativeCreds = credentials
+      .filter((c) => c.credentialType === 'ANDROID_KEYSTORE')
+      .map((c) => ({
+        id: c.id,
+        credentialId: c.credentialId,
+        deviceLabel: c.deviceLabel,
+        attestationStatus: c.attestationStatus,
+        securityLevel: c.securityLevel,
+        createdAt: c.createdAt,
+        lastUsedAt: c.lastUsedAt,
+      }));
+
+    const usableNativeCreds = nativeCreds.filter(
+      (c) => c.attestationStatus === 'HARDWARE_ATTESTED',
+    );
+
+    const activeException = await this.getActiveBiometricException(
+      actor.organizationId,
+      actor.userId,
+    );
+
+    return {
+      policy: {
+        enableBiometricVerification:
+          settings?.enableBiometricVerification ?? false,
+        requireBiometricOnCheckin: settings?.requireBiometricOnCheckin ?? false,
+        requireBiometricOnCheckout:
+          settings?.requireBiometricOnCheckout ?? false,
+        allowSelfieFallbackOnBiometricUnavailable:
+          settings?.allowSelfieFallbackOnBiometricUnavailable ?? true,
+      },
+      exception: activeException
+        ? {
+            id: activeException.id,
+            reason: activeException.reason,
+            expiresAt: activeException.expiresAt,
+          }
+        : null,
+      webauthn: {
+        currentRpId,
+        hasActiveCredential: usableWebauthnCreds.length > 0,
+        credentials: webauthnCredsAll,
+      },
+      nativeBiometric: {
+        hasActiveCredential: usableNativeCreds.length > 0,
+        credentials: nativeCreds,
+      },
+    };
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Android Keystore ECDSA P-256 Biometric Verification
+  // ───────────────────────────────────────────────────────────────────────────
+
+  async createNativeRegistrationChallenge(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+  ) {
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS);
+
+    const row = this.challengeRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      sessionFingerprint,
+      purpose: 'NATIVE_KEY_ATTESTATION',
+      action: 'register',
+      challenge,
+      expiresAt,
+    });
+    const saved = await this.challengeRepo.save(row);
+
+    return {
+      challengeId: saved.id,
+      challenge: saved.challenge,
+      expiresAt: saved.expiresAt.toISOString(),
+    };
+  }
+
+  async registerNativeBiometricKey(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: {
+      credentialId: string;
+      publicKeySpkiBase64: string;
+      challengeId?: string;
+      attestationCertificateChainBase64?: string[];
+      deviceLabel?: string;
+    },
+  ) {
+    let publicKeyObj: crypto.KeyObject;
+    try {
+      const derBuffer = Buffer.from(dto.publicKeySpkiBase64, 'base64');
+      publicKeyObj = crypto.createPublicKey({
+        key: derBuffer,
+        format: 'der',
+        type: 'spki',
+      });
+    } catch {
+      throw new BadRequestException(
+        'Invalid SPKI public key format for biometric credential',
+      );
+    }
+
+    if (
+      publicKeyObj.asymmetricKeyType !== 'ec' ||
+      publicKeyObj.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
+    ) {
+      throw new BadRequestException(
+        'Biometric credential must use ECDSA P-256 (prime256v1)',
+      );
+    }
+
+    if (!dto.challengeId) {
+      throw new BadRequestException(
+        'Android Keystore attestation challengeId is required',
+      );
+    }
+
+    const challengeRow = await this.consumeChallengeAtomically({
+      challengeId: dto.challengeId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      sessionFingerprint,
+      purpose: 'NATIVE_KEY_ATTESTATION',
+    });
+
+    const attestationResult = await verifyAndroidKeyAttestation({
+      expectedChallenge: challengeRow.challenge,
+      publicKeySpkiBase64: dto.publicKeySpkiBase64,
+      attestationCertificateChainBase64: dto.attestationCertificateChainBase64,
+    });
+
+    if (!attestationResult.verified) {
+      this.logger.warn(
+        `Rejected unattested Android biometric key registration for user ${actor.userId}: ${attestationResult.reason || 'unknown'}`,
+      );
+      throw new ForbiddenException(
+        attestationResult.reason ||
+          'Android Keystore hardware attestation could not be verified. Software or unverified keys cannot be registered.',
+      );
+    }
+
+    const existingSame = await this.credentialRepo.findOne({
+      where: {
+        credentialType: 'ANDROID_KEYSTORE',
+        credentialId: dto.credentialId,
+      },
+    });
+
+    if (
+      existingSame &&
+      (existingSame.userId !== actor.userId ||
+        existingSame.organizationId !== actor.organizationId)
+    ) {
+      throw new ForbiddenException(
+        'Credential identifier belongs to a different account',
+      );
+    }
+
+    // Revoke previous active Android Keystore keys for this user so stale
+    // keys from prior enrollments cannot remain active.
+    await this.credentialRepo
+      .createQueryBuilder()
+      .update(AttendanceAuthCredential)
+      .set({
+        isRevoked: true,
+        revokedAt: new Date(),
+        revokedReason: 'Replaced by new biometric key registration',
+      })
+      .where('organization_id = :orgId', { orgId: actor.organizationId })
+      .andWhere('user_id = :userId', { userId: actor.userId })
+      .andWhere('credential_type = :type', { type: 'ANDROID_KEYSTORE' })
+      .andWhere('credential_id != :credId', { credId: dto.credentialId })
+      .andWhere('is_revoked = false')
+      .execute();
+
+    if (existingSame) {
+      existingSame.publicKey = dto.publicKeySpkiBase64;
+      existingSame.deviceLabel = dto.deviceLabel || existingSame.deviceLabel;
+      existingSame.attestationStatus = attestationResult.attestationStatus;
+      existingSame.securityLevel = attestationResult.securityLevel;
+      existingSame.isRevoked = false;
+      existingSame.revokedAt = null;
+      existingSame.revokedReason = null;
+      const saved = await this.credentialRepo.save(existingSame);
+      return {
+        registered: true,
+        credential: {
+          id: saved.id,
+          credentialId: saved.credentialId,
+          deviceLabel: saved.deviceLabel,
+          attestationStatus: saved.attestationStatus,
+          securityLevel: saved.securityLevel,
+          createdAt: saved.createdAt,
+        },
+      };
+    }
+
+    const created = this.credentialRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      credentialType: 'ANDROID_KEYSTORE',
+      credentialId: dto.credentialId,
+      publicKey: dto.publicKeySpkiBase64,
+      counter: 0,
+      deviceType: 'android-keystore',
+      backedUp: false,
+      attestationStatus: attestationResult.attestationStatus,
+      securityLevel: attestationResult.securityLevel,
+      deviceLabel: dto.deviceLabel || 'Android Biometric Key',
+      isRevoked: false,
+    });
+    const saved = await this.credentialRepo.save(created);
+    return {
+      registered: true,
+      credential: {
+        id: saved.id,
+        credentialId: saved.credentialId,
+        deviceLabel: saved.deviceLabel,
+        attestationStatus: saved.attestationStatus,
+        securityLevel: saved.securityLevel,
+        createdAt: saved.createdAt,
+      },
+    };
+  }
+
+  async revokeNativeBiometricKey(
+    actor: AuthenticatedAttendanceActor,
+    dto: { credentialId?: string; reason?: string },
+  ) {
+    const qb = this.credentialRepo
+      .createQueryBuilder()
+      .update(AttendanceAuthCredential)
+      .set({
+        isRevoked: true,
+        revokedAt: new Date(),
+        revokedReason: dto.reason || 'Revoked by device/user',
+      })
+      .where('organization_id = :orgId', { orgId: actor.organizationId })
+      .andWhere('user_id = :userId', { userId: actor.userId })
+      .andWhere('credential_type = :type', { type: 'ANDROID_KEYSTORE' })
+      .andWhere('is_revoked = false');
+
+    if (dto.credentialId) {
+      qb.andWhere('credential_id = :credId', { credId: dto.credentialId });
+    }
+
+    const result = await qb.execute();
+    return { revokedCount: result.affected ?? 0 };
+  }
+
+  async createNativeBiometricChallenge(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: { action: 'check-in' | 'check-out'; credentialId: string },
+  ) {
+    const cred = await this.credentialRepo.findOne({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'ANDROID_KEYSTORE',
+        credentialId: dto.credentialId,
+        isRevoked: false,
+      },
+    });
+
+    if (!cred) {
+      throw new NotFoundException(
+        'Biometric key is not registered or has been revoked. Please re-register.',
+      );
+    }
+    if (cred.attestationStatus !== 'HARDWARE_ATTESTED') {
+      throw new ForbiddenException(
+        'Biometric credential lacks hardware key attestation and cannot produce strong biometric proof.',
+      );
+    }
+
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS);
+
+    const row = this.challengeRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      sessionFingerprint,
+      purpose: 'NATIVE_BIOMETRIC_ATTENDANCE',
+      action: dto.action,
+      challenge,
+      expiresAt,
+      credentialId: cred.credentialId,
+    });
+    const saved = await this.challengeRepo.save(row);
+
+    return {
+      challengeId: saved.id,
+      challenge: saved.challenge,
+      expiresAt: saved.expiresAt.toISOString(),
+    };
+  }
+
+  async verifyNativeBiometricChallenge(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: { challengeId: string; credentialId: string; signatureBase64: string },
+  ) {
+    const challengeRow = await this.consumeChallengeAtomically({
+      challengeId: dto.challengeId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      sessionFingerprint,
+      purpose: 'NATIVE_BIOMETRIC_ATTENDANCE',
+    });
+
+    if (
+      challengeRow.credentialId &&
+      challengeRow.credentialId !== dto.credentialId
+    ) {
+      throw new ForbiddenException(
+        'Credential mismatch for biometric challenge',
+      );
+    }
+
+    const cred = await this.credentialRepo.findOne({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'ANDROID_KEYSTORE',
+        credentialId: dto.credentialId,
+        isRevoked: false,
+      },
+    });
+
+    if (!cred) {
+      throw new UnauthorizedException(
+        'Biometric credential is missing or revoked',
+      );
+    }
+    if (cred.attestationStatus !== 'HARDWARE_ATTESTED') {
+      throw new ForbiddenException(
+        'Biometric credential lacks hardware key attestation and cannot be trusted',
+      );
+    }
+
+    let isValid = false;
+    try {
+      const publicKeyObj = crypto.createPublicKey({
+        key: Buffer.from(cred.publicKey, 'base64'),
+        format: 'der',
+        type: 'spki',
+      });
+      isValid = crypto.verify(
+        'sha256',
+        Buffer.from(challengeRow.challenge, 'utf8'),
+        publicKeyObj,
+        Buffer.from(dto.signatureBase64, 'base64'),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Native biometric signature parse/verify error for user ${actor.userId}: ${(err as Error).message}`,
+      );
+      isValid = false;
+    }
+
+    if (!isValid) {
+      throw new UnauthorizedException(
+        'Biometric cryptographic signature verification failed',
+      );
+    }
+
+    const now = new Date();
+    await this.credentialRepo.update(cred.id, { lastUsedAt: now });
+
+    return this.issueProofToken(
+      challengeRow.id,
+      'NATIVE_BIOMETRIC',
+      cred.credentialId,
+      now,
+    );
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // WebAuthn (Mobile PWA) Registration & Authentication
+  // ───────────────────────────────────────────────────────────────────────────
+
+  async generateWebAuthnRegistrationOptions(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    req?: Request,
+  ) {
+    const { rpID, rpName } = this.resolveWebAuthnRpAndOrigin(req);
+
+    const existingCreds = await this.credentialRepo.find({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+        rpId: rpID,
+        isRevoked: false,
+      },
+    });
+
+    const userName =
+      actor.email || actor.userName || `employee-${actor.userId.slice(0, 8)}`;
+    const userDisplayName =
+      [actor.firstName, actor.lastName].filter(Boolean).join(' ').trim() ||
+      userName;
+
+    const options = await generateRegistrationOptions({
+      rpName,
+      rpID,
+      userName,
+      userDisplayName,
+      userID: Uint8Array.from(Buffer.from(actor.userId, 'utf8')),
+      timeout: CHALLENGE_TTL_MS,
+      attestationType: 'none',
+      excludeCredentials: existingCreds.map((c) => ({
+        id: c.credentialId,
+        transports: (c.transports || undefined) as
+          | AuthenticatorTransport[]
+          | undefined,
+      })),
+      authenticatorSelection: {
+        authenticatorAttachment: 'platform',
+        residentKey: 'preferred',
+        userVerification: 'required',
+      },
+    });
+
+    const row = this.challengeRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      sessionFingerprint,
+      purpose: 'WEBAUTHN_REGISTRATION',
+      action: 'register',
+      challenge: options.challenge,
+      expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
+    });
+    const saved = await this.challengeRepo.save(row);
+
+    return {
+      challengeId: saved.id,
+      options,
+    };
+  }
+
+  async verifyWebAuthnRegistration(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: {
+      challengeId: string;
+      response: RegistrationResponseJSON;
+      deviceLabel?: string;
+    },
+    req?: Request,
+  ) {
+    const { origin, rpID } = this.resolveWebAuthnRpAndOrigin(req);
+
+    const challengeRow = await this.consumeChallengeAtomically({
+      challengeId: dto.challengeId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      sessionFingerprint,
+      purpose: 'WEBAUTHN_REGISTRATION',
+    });
+
+    let verification: VerifiedRegistrationResponse;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: dto.response,
+        expectedChallenge: challengeRow.challenge,
+        expectedOrigin: origin,
+        expectedRPID: rpID,
+        requireUserVerification: true,
+      });
+    } catch (err) {
+      throw new BadRequestException(
+        `WebAuthn registration verification failed: ${(err as Error).message}`,
+      );
+    }
+
+    if (!verification.verified || !verification.registrationInfo) {
+      throw new UnauthorizedException('WebAuthn registration was not verified');
+    }
+
+    const { registrationInfo } = verification;
+    if (!registrationInfo.userVerified) {
+      throw new UnauthorizedException(
+        'Device user verification (biometric or screen lock) is required',
+      );
+    }
+
+    const existing = await this.credentialRepo.findOne({
+      where: {
+        credentialType: 'WEBAUTHN',
+        credentialId: registrationInfo.credential.id,
+      },
+    });
+
+    if (
+      existing &&
+      (existing.userId !== actor.userId ||
+        existing.organizationId !== actor.organizationId)
+    ) {
+      throw new ForbiddenException(
+        'This passkey credential is already registered to another user',
+      );
+    }
+
+    const publicKeyBase64Url = Buffer.from(
+      registrationInfo.credential.publicKey,
+    ).toString('base64url');
+
+    const credEntity = existing
+      ? Object.assign(existing, {
+          publicKey: publicKeyBase64Url,
+          counter: registrationInfo.credential.counter,
+          transports: registrationInfo.credential.transports || null,
+          deviceType: registrationInfo.credentialDeviceType,
+          backedUp: registrationInfo.credentialBackedUp,
+          aaguid: registrationInfo.aaguid,
+          rpId: rpID,
+          attestationStatus: 'WEBAUTHN_VERIFIED' as const,
+          securityLevel: 'WEBAUTHN_PLATFORM' as const,
+          deviceLabel:
+            dto.deviceLabel || existing.deviceLabel || 'Mobile Browser Passkey',
+          isRevoked: false,
+          revokedAt: null,
+          revokedReason: null,
+        })
+      : this.credentialRepo.create({
+          organizationId: actor.organizationId,
+          userId: actor.userId,
+          credentialType: 'WEBAUTHN',
+          credentialId: registrationInfo.credential.id,
+          publicKey: publicKeyBase64Url,
+          counter: registrationInfo.credential.counter,
+          transports: registrationInfo.credential.transports || null,
+          deviceType: registrationInfo.credentialDeviceType,
+          backedUp: registrationInfo.credentialBackedUp,
+          aaguid: registrationInfo.aaguid,
+          rpId: rpID,
+          attestationStatus: 'WEBAUTHN_VERIFIED',
+          securityLevel: 'WEBAUTHN_PLATFORM',
+          deviceLabel: dto.deviceLabel || 'Mobile Browser Passkey',
+          isRevoked: false,
+        });
+
+    const saved = await this.credentialRepo.save(credEntity);
+
+    return {
+      verified: true,
+      credential: {
+        id: saved.id,
+        credentialId: saved.credentialId,
+        deviceLabel: saved.deviceLabel,
+        deviceType: saved.deviceType,
+        backedUp: saved.backedUp,
+        isSyncedPasskey: Boolean(saved.backedUp),
+        rpId: saved.rpId,
+        createdAt: saved.createdAt,
+      },
+    };
+  }
+
+  async generateWebAuthnAuthenticationOptions(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: { action: 'check-in' | 'check-out' },
+    req?: Request,
+  ) {
+    const { rpID } = this.resolveWebAuthnRpAndOrigin(req);
+
+    const activeCreds = await this.credentialRepo.find({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+        rpId: rpID,
+        isRevoked: false,
+      },
+    });
+
+    if (activeCreds.length === 0) {
+      return {
+        hasRegisteredCredential: false,
+        challengeId: null,
+        options: null,
+      };
+    }
+
+    const options = await generateAuthenticationOptions({
+      rpID,
+      timeout: CHALLENGE_TTL_MS,
+      allowCredentials: activeCreds.map((c) => ({
+        id: c.credentialId,
+        transports: (c.transports || undefined) as
+          | AuthenticatorTransport[]
+          | undefined,
+      })),
+      userVerification: 'required',
+    });
+
+    const row = this.challengeRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      sessionFingerprint,
+      purpose: 'WEBAUTHN_ATTENDANCE',
+      action: dto.action,
+      challenge: options.challenge,
+      expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
+    });
+    const saved = await this.challengeRepo.save(row);
+
+    return {
+      hasRegisteredCredential: true,
+      challengeId: saved.id,
+      options,
+    };
+  }
+
+  async verifyWebAuthnAuthentication(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: { challengeId: string; response: AuthenticationResponseJSON },
+    req?: Request,
+  ) {
+    const { origin, rpID } = this.resolveWebAuthnRpAndOrigin(req);
+
+    const challengeRow = await this.consumeChallengeAtomically({
+      challengeId: dto.challengeId,
+      userId: actor.userId,
+      organizationId: actor.organizationId,
+      sessionFingerprint,
+      purpose: 'WEBAUTHN_ATTENDANCE',
+    });
+
+    const cred = await this.credentialRepo.findOne({
+      where: {
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+        rpId: rpID,
+        credentialId: dto.response.id,
+        isRevoked: false,
+      },
+    });
+
+    if (!cred) {
+      throw new UnauthorizedException(
+        'Registered WebAuthn credential not found for this domain or has been revoked',
+      );
+    }
+
+    let verification: VerifiedAuthenticationResponse;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response: dto.response,
+        expectedChallenge: challengeRow.challenge,
+        expectedOrigin: origin,
+        expectedRPID: rpID,
+        credential: {
+          id: cred.credentialId,
+          publicKey: Uint8Array.from(Buffer.from(cred.publicKey, 'base64url')),
+          counter: cred.counter,
+          transports: (cred.transports || undefined) as
+            | AuthenticatorTransport[]
+            | undefined,
+        },
+        requireUserVerification: true,
+      });
+    } catch (err) {
+      throw new UnauthorizedException(
+        `WebAuthn verification failed: ${(err as Error).message}`,
+      );
+    }
+
+    if (
+      !verification.verified ||
+      !verification.authenticationInfo.userVerified
+    ) {
+      throw new UnauthorizedException(
+        'WebAuthn user verification did not succeed',
+      );
+    }
+
+    // Replay check on monotonic signature counter when authenticator supports counters
+    const newCounter = verification.authenticationInfo.newCounter;
+    if (cred.counter > 0 && newCounter <= cred.counter) {
+      throw new UnauthorizedException(
+        'WebAuthn replay detected (authenticator counter did not advance)',
+      );
+    }
+
+    const now = new Date();
+    await this.credentialRepo.update(cred.id, {
+      counter: newCounter,
+      lastUsedAt: now,
+    });
+
+    return this.issueProofToken(
+      challengeRow.id,
+      'WEBAUTHN_USER_VERIFICATION',
+      cred.credentialId,
+      now,
+    );
+  }
+
+  async revokeWebAuthnCredential(
+    actor: AuthenticatedAttendanceActor,
+    credentialRecordId: string,
+    reason?: string,
+  ) {
+    const cred = await this.credentialRepo.findOne({
+      where: {
+        id: credentialRecordId,
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+      },
+    });
+    if (!cred) {
+      throw new NotFoundException('WebAuthn credential not found');
+    }
+    if (cred.isRevoked) {
+      return { revoked: true, id: cred.id };
+    }
+    cred.isRevoked = true;
+    cred.revokedAt = new Date();
+    cred.revokedReason = reason || 'Revoked by user';
+    await this.credentialRepo.save(cred);
+    return { revoked: true, id: cred.id };
+  }
+
+  /**
+   * Controlled passkey recovery when an employee's registered WebAuthn
+   * credential becomes unavailable (e.g. device replaced or passkeys cleared).
+   * Requires verifying the employee's current account password before revoking
+   * unavailable credentials and issuing fresh registration options.
+   */
+  async recoverWebAuthnCredentials(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: { currentPassword: string; reason?: string },
+    req?: Request,
+  ) {
+    const user = await this.userRepo.findOne({
+      where: {
+        id: actor.userId,
+        organizationId: actor.organizationId,
+      },
+      select: ['id', 'password', 'isActive'],
+    });
+
+    if (!user || !user.isActive) {
+      throw new UnauthorizedException('User account is not active');
+    }
+
+    const comparePassword = (
+      bcrypt as unknown as {
+        compare: (data: string, encrypted: string) => Promise<boolean>;
+      }
+    ).compare;
+    const passwordMatches = await comparePassword(
+      dto.currentPassword,
+      user.password,
+    );
+    if (!passwordMatches) {
+      throw new UnauthorizedException('Incorrect account password');
+    }
+
+    const currentRpId = this.resolveOptionalRpId(req);
+
+    const qb = this.credentialRepo
+      .createQueryBuilder()
+      .update(AttendanceAuthCredential)
+      .set({
+        isRevoked: true,
+        revokedAt: new Date(),
+        revokedReason:
+          dto.reason || 'Controlled recovery after password verification',
+      })
+      .where('organization_id = :orgId', { orgId: actor.organizationId })
+      .andWhere('user_id = :userId', { userId: actor.userId })
+      .andWhere('credential_type = :type', { type: 'WEBAUTHN' })
+      .andWhere('is_revoked = false');
+
+    if (currentRpId) {
+      qb.andWhere('rp_id = :rpId', { rpId: currentRpId });
+    }
+
+    const updateResult = await qb.execute();
+
+    const registration = await this.generateWebAuthnRegistrationOptions(
+      actor,
+      sessionFingerprint,
+      req,
+    );
+
+    return {
+      recovered: true,
+      revokedCount: updateResult.affected ?? 0,
+      ...registration,
+    };
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Challenge & Proof Token Lifecycle (Atomic Single-Use Enforcement)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  private async consumeChallengeAtomically(params: {
+    challengeId: string;
+    userId: string;
+    organizationId: string;
+    sessionFingerprint: string;
+    purpose: AttendanceVerificationChallenge['purpose'];
+  }): Promise<AttendanceVerificationChallenge> {
+    const now = new Date();
+    const updateResult = await this.challengeRepo
+      .createQueryBuilder()
+      .update(AttendanceVerificationChallenge)
+      .set({ consumedAt: now })
+      .where('id = :id', { id: params.challengeId })
+      .andWhere('user_id = :userId', { userId: params.userId })
+      .andWhere('organization_id = :orgId', { orgId: params.organizationId })
+      .andWhere('session_fingerprint = :fp', { fp: params.sessionFingerprint })
+      .andWhere('purpose = :purpose', { purpose: params.purpose })
+      .andWhere('consumed_at IS NULL')
+      .andWhere('expires_at > :now', { now })
+      .returning('*')
+      .execute();
+
+    const rawRows = updateResult.raw as RawChallengeRow[] | undefined;
+    const rawRow = rawRows?.[0];
+    if (!rawRow) {
+      const existing = await this.challengeRepo.findOne({
+        where: { id: params.challengeId },
+      });
+      if (!existing) {
+        throw new BadRequestException('Verification challenge not found');
+      }
+      if (
+        existing.userId !== params.userId ||
+        existing.organizationId !== params.organizationId
+      ) {
+        throw new ForbiddenException(
+          'Challenge does not belong to the authenticated employee',
+        );
+      }
+      if (existing.sessionFingerprint !== params.sessionFingerprint) {
+        throw new ForbiddenException(
+          'Challenge is not bound to the current session',
+        );
+      }
+      if (existing.consumedAt) {
+        throw new BadRequestException(
+          'Verification challenge has already been used',
+        );
+      }
+      if (existing.expiresAt <= now) {
+        throw new BadRequestException(
+          'Verification challenge expired. Please try again.',
+        );
+      }
+      throw new BadRequestException('Invalid verification challenge');
+    }
+
+    return {
+      id: rawRow.id,
+      organizationId: rawRow.organization_id,
+      userId: rawRow.user_id,
+      sessionFingerprint: rawRow.session_fingerprint,
+      purpose: rawRow.purpose,
+      action: rawRow.action,
+      challenge: rawRow.challenge,
+      expiresAt: new Date(rawRow.expires_at),
+      consumedAt: rawRow.consumed_at ? new Date(rawRow.consumed_at) : null,
+      verifiedAt: rawRow.verified_at ? new Date(rawRow.verified_at) : null,
+      verificationMethod: rawRow.verification_method,
+      credentialId: rawRow.credential_id,
+      proofTokenHash: rawRow.proof_token_hash,
+      proofExpiresAt: rawRow.proof_expires_at
+        ? new Date(rawRow.proof_expires_at)
+        : null,
+      proofConsumedAt: rawRow.proof_consumed_at
+        ? new Date(rawRow.proof_consumed_at)
+        : null,
+      createdAt: new Date(rawRow.created_at),
+    };
+  }
+
+  private async issueProofToken(
+    challengeId: string,
+    verificationMethod: AttendanceVerificationMethod,
+    credentialId: string,
+    verifiedAt: Date,
+  ) {
+    const rawProofToken = crypto.randomBytes(32).toString('base64url');
+    const proofTokenHash = crypto
+      .createHash('sha256')
+      .update(rawProofToken)
+      .digest('hex');
+    const proofExpiresAt = new Date(verifiedAt.getTime() + PROOF_TTL_MS);
+
+    await this.challengeRepo.update(challengeId, {
+      verifiedAt,
+      verificationMethod,
+      credentialId,
+      proofTokenHash,
+      proofExpiresAt,
+    });
+
+    return {
+      verified: true,
+      verificationProofToken: rawProofToken,
+      verificationMethod,
+      verifiedAt: verifiedAt.toISOString(),
+      expiresAt: proofExpiresAt.toISOString(),
+    };
+  }
+
+  /**
+   * Atomically consumes a server-issued verificationProofToken inside a DB
+   * transaction so it can never be replayed or cross-used between Punch In and
+   * Punch Out, users, organizations, or sessions.
+   */
+  async consumeProofToken(
+    manager: EntityManager,
+    params: {
+      token: string;
+      userId: string;
+      organizationId: string;
+      sessionFingerprint?: string;
+      expectedAction: 'check-in' | 'check-out';
+    },
+  ): Promise<VerificationProofConsumptionResult> {
+    const proofTokenHash = crypto
+      .createHash('sha256')
+      .update(params.token)
+      .digest('hex');
+    const now = new Date();
+
+    const qb = manager
+      .createQueryBuilder()
+      .update(AttendanceVerificationChallenge)
+      .set({ proofConsumedAt: now })
+      .where('proof_token_hash = :hash', { hash: proofTokenHash })
+      .andWhere('user_id = :userId', { userId: params.userId })
+      .andWhere('organization_id = :orgId', { orgId: params.organizationId })
+      .andWhere('purpose IN (:...purposes)', {
+        purposes: ['NATIVE_BIOMETRIC_ATTENDANCE', 'WEBAUTHN_ATTENDANCE'],
+      })
+      .andWhere('action = :action', { action: params.expectedAction })
+      .andWhere('proof_consumed_at IS NULL')
+      .andWhere('proof_expires_at > :now', { now });
+
+    if (params.sessionFingerprint) {
+      qb.andWhere('session_fingerprint = :fp', {
+        fp: params.sessionFingerprint,
+      });
+    }
+
+    const result = await qb.returning('*').execute();
+    const rawRows = result.raw as RawChallengeRow[] | undefined;
+    const rawRow = rawRows?.[0];
+
+    if (!rawRow) {
+      const existing = await manager.findOne(AttendanceVerificationChallenge, {
+        where: { proofTokenHash },
+      });
+      if (!existing) {
+        throw new UnauthorizedException(
+          'Invalid biometric verification proof. Please verify again.',
+        );
+      }
+      if (
+        existing.userId !== params.userId ||
+        existing.organizationId !== params.organizationId
+      ) {
+        throw new ForbiddenException(
+          'Verification proof does not belong to this employee',
+        );
+      }
+      if (
+        params.sessionFingerprint &&
+        existing.sessionFingerprint !== params.sessionFingerprint
+      ) {
+        throw new ForbiddenException(
+          'Verification proof is bound to a different session',
+        );
+      }
+      if (existing.action !== params.expectedAction) {
+        throw new BadRequestException(
+          `Verification proof for ${existing.action} cannot be used for ${params.expectedAction}`,
+        );
+      }
+      if (existing.proofConsumedAt) {
+        throw new BadRequestException(
+          'Biometric verification proof has already been used',
+        );
+      }
+      if (existing.proofExpiresAt && existing.proofExpiresAt <= now) {
+        throw new BadRequestException(
+          'Biometric verification expired. Please authenticate again.',
+        );
+      }
+      throw new UnauthorizedException(
+        'Biometric verification proof is invalid',
+      );
+    }
+
+    return {
+      verificationMethod: rawRow.verification_method || 'NATIVE_BIOMETRIC',
+      verifiedAt: rawRow.verified_at ? new Date(rawRow.verified_at) : now,
+      credentialId: rawRow.credential_id ?? null,
+    };
+  }
+
+  private isKnownWebAuthnCapableUserAgent(userAgent?: string): boolean {
+    if (!userAgent) return false;
+    const chromeMatch = userAgent.match(/(?:Chrome|CriOS)\/(\d+)/i);
+    if (chromeMatch && Number(chromeMatch[1]) >= 90) return true;
+    const edgeMatch = userAgent.match(/EdgA?\/(\d+)/i);
+    if (edgeMatch && Number(edgeMatch[1]) >= 90) return true;
+    const ffMatch = userAgent.match(/Firefox\/(\d+)/i);
+    if (ffMatch && Number(ffMatch[1]) >= 100) return true;
+    const safariMatch = userAgent.match(/Version\/(\d+)\..*Safari\//i);
+    if (safariMatch && Number(safariMatch[1]) >= 15) return true;
+    return false;
+  }
+
+  async authorizeFallback(
+    actor: AuthenticatedAttendanceActor,
+    sessionFingerprint: string,
+    dto: {
+      action: 'check-in' | 'check-out';
+      source: 'PWA' | 'ANDROID';
+      reason: string;
+      capabilitySnapshot?: Record<string, any>;
+    },
+    req?: Request,
+  ) {
+    const settings = await this.settingsRepo.findOne({
+      where: { organizationId: actor.organizationId },
+    });
+
+    const biometricEnabled = settings?.enableBiometricVerification ?? false;
+    const requiredForAction =
+      biometricEnabled &&
+      (dto.action === 'check-in'
+        ? (settings?.requireBiometricOnCheckin ?? false)
+        : (settings?.requireBiometricOnCheckout ?? false));
+
+    if (!requiredForAction) {
+      return {
+        authorized: true,
+        verificationMethod: 'NOT_REQUIRED' as const,
+        fallbackProofToken: null,
+        reason: 'POLICY_DISABLED',
+      };
+    }
+
+    const activeException = await this.getActiveBiometricException(
+      actor.organizationId,
+      actor.userId,
+    );
+
+    const normalizedReason = dto.reason.trim().toUpperCase();
+    let grantedReason: AttendanceVerificationFallbackReason;
+
+    if (activeException) {
+      grantedReason = 'HR_AUTHORIZED_EXCEPTION';
+    } else {
+      if (
+        !ALLOWED_CLIENT_FALLBACK_REASONS.has(
+          normalizedReason as AttendanceVerificationFallbackReason,
+        )
+      ) {
+        throw new BadRequestException(
+          'Unsupported biometric fallback reason provided',
+        );
+      }
+
+      if (!(settings?.allowSelfieFallbackOnBiometricUnavailable ?? true)) {
+        throw new ForbiddenException(
+          'Selfie-only fallback is disabled by organization attendance policy. Contact HR for a biometric exception.',
+        );
+      }
+
+      if (dto.source === 'PWA') {
+        const currentRpId = this.resolveOptionalRpId(req);
+        const existingCreds = await this.credentialRepo.find({
+          where: {
+            organizationId: actor.organizationId,
+            userId: actor.userId,
+            credentialType: 'WEBAUTHN',
+            ...(currentRpId ? { rpId: currentRpId } : {}),
+            isRevoked: false,
+          },
+        });
+        if (existingCreds.length > 0) {
+          throw new ForbiddenException(
+            'A registered passkey already exists for this domain. Complete passkey authentication instead of fallback.',
+          );
+        }
+
+        const snap = dto.capabilitySnapshot || {};
+        if (
+          snap.isWebAuthnSupported === true &&
+          snap.isPlatformAuthenticatorAvailable === true
+        ) {
+          throw new ForbiddenException(
+            'Passkey registration is mandatory on supported browsers and cannot use selfie-only fallback.',
+          );
+        }
+
+        const uaHeader: unknown = req?.headers?.['user-agent'];
+        const userAgent =
+          typeof uaHeader === 'string'
+            ? uaHeader
+            : Array.isArray(uaHeader) && typeof uaHeader[0] === 'string'
+              ? uaHeader[0]
+              : undefined;
+
+        if (
+          !userAgent ||
+          (normalizedReason === 'WEBAUTHN_UNSUPPORTED' &&
+            this.isKnownWebAuthnCapableUserAgent(userAgent))
+        ) {
+          this.logger.warn(
+            `Blocked fabricated PWA fallback claim (${normalizedReason}) for user ${actor.userId} UA="${userAgent || 'missing'}"`,
+          );
+          throw new ForbiddenException(
+            'Device unavailability could not be reliably established. Complete passkey setup or request an authorized HR exception.',
+          );
+        }
+      } else if (dto.source === 'ANDROID') {
+        const activeNativeCred = await this.credentialRepo.findOne({
+          where: {
+            organizationId: actor.organizationId,
+            userId: actor.userId,
+            credentialType: 'ANDROID_KEYSTORE',
+            attestationStatus: 'HARDWARE_ATTESTED',
+            isRevoked: false,
+          },
+        });
+        if (
+          activeNativeCred &&
+          (normalizedReason === 'BIOMETRIC_HARDWARE_UNAVAILABLE' ||
+            normalizedReason === 'HARDWARE_ATTESTATION_UNAVAILABLE')
+        ) {
+          throw new ForbiddenException(
+            'An active hardware-attested biometric key exists for this device. Authenticate with your biometric prompt.',
+          );
+        }
+      }
+
+      grantedReason = normalizedReason as AttendanceVerificationFallbackReason;
+    }
+
+    const now = new Date();
+    const challengeRow = this.challengeRepo.create({
+      organizationId: actor.organizationId,
+      userId: actor.userId,
+      sessionFingerprint,
+      purpose: 'FALLBACK_AUTHORIZATION',
+      action: dto.action,
+      challenge: crypto.randomBytes(16).toString('base64url'),
+      expiresAt: new Date(now.getTime() + PROOF_TTL_MS),
+      consumedAt: now,
+    });
+    const saved = await this.challengeRepo.save(challengeRow);
+
+    const issued = await this.issueProofToken(
+      saved.id,
+      'SELFIE_ONLY',
+      grantedReason,
+      now,
+    );
+
+    this.logger.log(
+      `Authorized biometric fallback (${grantedReason}) for user ${actor.userId} action=${dto.action} source=${dto.source}`,
+    );
+
+    return {
+      authorized: true,
+      verificationMethod: 'SELFIE_ONLY' as const,
+      fallbackProofToken: issued.verificationProofToken,
+      fallbackReason: grantedReason,
+      expiresAt: issued.expiresAt,
+    };
+  }
+
+  async consumeFallbackProofToken(
+    manager: EntityManager,
+    params: {
+      token: string;
+      userId: string;
+      organizationId: string;
+      sessionFingerprint?: string;
+      expectedAction: 'check-in' | 'check-out';
+    },
+  ): Promise<{ fallbackReason: AttendanceVerificationFallbackReason }> {
+    const proofTokenHash = crypto
+      .createHash('sha256')
+      .update(params.token)
+      .digest('hex');
+    const now = new Date();
+
+    const qb = manager
+      .createQueryBuilder()
+      .update(AttendanceVerificationChallenge)
+      .set({ proofConsumedAt: now })
+      .where('proof_token_hash = :hash', { hash: proofTokenHash })
+      .andWhere('user_id = :userId', { userId: params.userId })
+      .andWhere('organization_id = :orgId', { orgId: params.organizationId })
+      .andWhere('purpose = :purpose', { purpose: 'FALLBACK_AUTHORIZATION' })
+      .andWhere('action = :action', { action: params.expectedAction })
+      .andWhere('proof_consumed_at IS NULL')
+      .andWhere('proof_expires_at > :now', { now });
+
+    if (params.sessionFingerprint) {
+      qb.andWhere('session_fingerprint = :fp', {
+        fp: params.sessionFingerprint,
+      });
+    }
+
+    const result = await qb.returning('*').execute();
+    const rawRows = result.raw as RawChallengeRow[] | undefined;
+    const rawRow = rawRows?.[0];
+
+    if (!rawRow) {
+      throw new ForbiddenException(
+        'Fallback authorization proof is invalid, expired, already used, or bound to another session/action.',
+      );
+    }
+
+    return {
+      fallbackReason: (rawRow.credential_id ||
+        'BIOMETRIC_HARDWARE_UNAVAILABLE') as AttendanceVerificationFallbackReason,
+    };
+  }
+
+  async listBiometricExceptions(actor: AuthenticatedAttendanceActor) {
+    this.assertAdminOrHrActor(actor);
+    return this.exceptionRepo.find({
+      where: { organizationId: actor.organizationId },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async createBiometricException(
+    actor: AuthenticatedAttendanceActor,
+    dto: { userId: string; reason: string; expiresAt?: string },
+  ) {
+    this.assertAdminOrHrActor(actor);
+    const expiresAt = dto.expiresAt
+      ? new Date(dto.expiresAt)
+      : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+    await this.exceptionRepo
+      .createQueryBuilder()
+      .update(AttendanceBiometricException)
+      .set({ isActive: false })
+      .where('organization_id = :orgId', { orgId: actor.organizationId })
+      .andWhere('user_id = :userId', { userId: dto.userId })
+      .andWhere('is_active = true')
+      .execute();
+
+    const created = this.exceptionRepo.create({
+      organizationId: actor.organizationId,
+      userId: dto.userId,
+      approvedByUserId: actor.userId,
+      reason: dto.reason.trim(),
+      expiresAt,
+      isActive: true,
+    });
+    return this.exceptionRepo.save(created);
+  }
+
+  async revokeBiometricException(
+    actor: AuthenticatedAttendanceActor,
+    exceptionId: string,
+  ) {
+    this.assertAdminOrHrActor(actor);
+    const row = await this.exceptionRepo.findOne({
+      where: { id: exceptionId, organizationId: actor.organizationId },
+    });
+    if (!row) {
+      throw new NotFoundException('Biometric exception not found');
+    }
+    row.isActive = false;
+    await this.exceptionRepo.save(row);
+    return { revoked: true, id: row.id };
+  }
+}

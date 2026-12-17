@@ -5,3 +5,7 @@ export * from './wifi-location.entity';
 export * from './attendance-settings.entity';
 export * from './branch.entity';
 export * from './attendance-shift.entity';
+export * from './attendance-verification.types';
+export * from './attendance-auth-credential.entity';
+export * from './attendance-verification-challenge.entity';
+export * from './attendance-biometric-exception.entity';

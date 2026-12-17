@@ -137,6 +137,39 @@ export class CreateAttendanceSettingsDto {
   enableCheckoutValidation?: boolean;
 
   @ApiPropertyOptional({
+    example: false,
+    description: 'Enable biometric / WebAuthn attendance verification',
+  })
+  @IsBoolean()
+  @IsOptional()
+  enableBiometricVerification?: boolean;
+
+  @ApiPropertyOptional({
+    example: false,
+    description: 'Require biometric / WebAuthn verification during Punch In',
+  })
+  @IsBoolean()
+  @IsOptional()
+  requireBiometricOnCheckin?: boolean;
+
+  @ApiPropertyOptional({
+    example: false,
+    description: 'Require biometric / WebAuthn verification during Punch Out',
+  })
+  @IsBoolean()
+  @IsOptional()
+  requireBiometricOnCheckout?: boolean;
+
+  @ApiPropertyOptional({
+    example: true,
+    description:
+      'Allow selfie-only fallback when device biometric hardware or WebAuthn is unavailable',
+  })
+  @IsBoolean()
+  @IsOptional()
+  allowSelfieFallbackOnBiometricUnavailable?: boolean;
+
+  @ApiPropertyOptional({
     example: 480,
     description:
       'Minimum working minutes required for Full Present status (e.g. 480 = 8 hours). When null, the full shift duration is used.',

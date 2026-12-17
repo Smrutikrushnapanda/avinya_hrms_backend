@@ -134,4 +134,28 @@ export class CreateAttendanceLogDto {
   @IsBoolean()
   @Transform(({ value }) => toBoolean(value))
   enableGPSValidation?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Single-use server-issued verification proof token obtained from native biometric or WebAuthn verification',
+  })
+  @IsOptional()
+  @IsString()
+  verificationProofToken?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Single-use server-issued fallback authorization proof token obtained from POST /attendance/verification/fallback/authorize',
+  })
+  @IsOptional()
+  @IsString()
+  fallbackProofToken?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Deprecated direct fallback reason: ignored unless paired with a valid fallbackProofToken or an active HR exception',
+  })
+  @IsOptional()
+  @IsString()
+  verificationFallbackReason?: string;
 }

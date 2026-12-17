@@ -14,9 +14,16 @@ import {
   ForbiddenException,
   UploadedFile,
   UseGuards,
+  Req,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth-core/guards/jwt-auth.guard';
 import { AttendanceService } from './attendance.service';
+import {
+  AttendanceVerificationService,
+  AuthenticatedAttendanceActor,
+} from './attendance-verification.service';
 import {
   CreateAttendanceLogDto,
   BypassAttendanceLogDto,
@@ -64,6 +71,7 @@ export class AttendanceController {
   constructor(
     private readonly attendanceService: AttendanceService,
     private readonly storageService: StorageService,
+    private readonly verificationService: AttendanceVerificationService,
   ) {}
 
   private isSuperadmin(actor: User): boolean {
@@ -361,6 +369,7 @@ export class AttendanceController {
 
   // 🕒 Log a punch (with optional photo)
   @Post('log')
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @UseInterceptors(FileInterceptor('photo'))
   @ApiOperation({ summary: 'Log a punch (check-in/check-out)' })
   @ApiConsumes('multipart/form-data')
@@ -425,12 +434,32 @@ export class AttendanceController {
   async logAttendance(
     @Body() dto: CreateAttendanceLogDto,
     @UploadedFile() photo?: Express.Multer.File,
+    @GetUser() actor?: AuthenticatedAttendanceActor,
+    @Req() req?: Request,
   ): Promise<{
     status: 'success' | 'anomaly';
     data: AttendanceLog;
     reasons?: string[];
   }> {
-    return this.attendanceService.logAttendance(dto, photo);
+    if (actor) {
+      if (actor.organizationId && dto.organizationId !== actor.organizationId) {
+        throw new ForbiddenException(
+          'Access denied: organization mismatch',
+        );
+      }
+      if (actor.userId && dto.userId !== actor.userId) {
+        throw new ForbiddenException(
+          'You can only log attendance for your own account',
+        );
+      }
+    }
+    const sessionFingerprint = actor
+      ? this.verificationService.extractSessionFingerprint(req, actor)
+      : undefined;
+    return this.attendanceService.logAttendance(dto, photo, {
+      actor,
+      sessionFingerprint,
+    });
   }
 
   // 🔓 Admin Bypass: Log attendance with explicit punch type

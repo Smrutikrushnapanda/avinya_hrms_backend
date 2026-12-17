@@ -82,6 +82,35 @@ export class AttendanceSettings {
   })
   enableCheckoutValidation!: boolean;
 
+  // Biometric & WebAuthn Attendance Verification (disabled by default for existing orgs)
+  @Column({
+    name: 'enable_biometric_verification',
+    type: 'boolean',
+    default: false,
+  })
+  enableBiometricVerification!: boolean;
+
+  @Column({
+    name: 'require_biometric_on_checkin',
+    type: 'boolean',
+    default: false,
+  })
+  requireBiometricOnCheckin!: boolean;
+
+  @Column({
+    name: 'require_biometric_on_checkout',
+    type: 'boolean',
+    default: false,
+  })
+  requireBiometricOnCheckout!: boolean;
+
+  @Column({
+    name: 'allow_selfie_fallback_on_biometric_unavailable',
+    type: 'boolean',
+    default: true,
+  })
+  allowSelfieFallbackOnBiometricUnavailable!: boolean;
+
   // Minimum working minutes required for Full Present status
   @Column({ name: 'required_working_minutes', type: 'int', nullable: true })
   requiredWorkingMinutes!: number | null;
