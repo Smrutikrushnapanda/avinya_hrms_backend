@@ -325,4 +325,54 @@ describe('AttendanceService biometric policy enforcement', () => {
     expect(savedLogStore[0].verificationStatus).toBe('NOT_REQUIRED');
     expect(savedLogStore[0].verificationFallbackReason).toBe('POLICY_EXCEPTION');
   });
+
+  it('enforces verification on employee self-service bypass while keeping admin bypass working', async () => {
+    const { service, savedLogStore, verificationService } = buildService({
+      settings: {
+        enableBiometricVerification: true,
+        requireBiometricOnCheckin: true,
+      },
+    });
+
+    await expect(
+      service.logAttendanceBypass(
+        { ...baseDto, type: 'check-in' },
+        { originalname: 'selfie.jpg' } as any,
+        userId,
+        { sessionFingerprint: 'fp-1', enforceBiometricVerification: true },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    const verifiedRes = await service.logAttendanceBypass(
+      {
+        ...baseDto,
+        type: 'check-in',
+        verificationProofToken: 'bypass-webauthn-proof',
+      },
+      { originalname: 'selfie.jpg' } as any,
+      userId,
+      { sessionFingerprint: 'fp-1', enforceBiometricVerification: true },
+    );
+    expect(verifiedRes.status).toBe('success');
+    expect(verificationService.consumeProofToken).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        token: 'bypass-webauthn-proof',
+        expectedAction: 'check-in',
+        sessionFingerprint: 'fp-1',
+      }),
+    );
+    expect(savedLogStore[0].verificationMethod).toBe('NATIVE_BIOMETRIC');
+    expect(savedLogStore[0].verificationStatus).toBe('VERIFIED');
+
+    const adminRes = await service.logAttendanceBypass(
+      { ...baseDto, type: 'check-out' },
+      { originalname: 'selfie.jpg' } as any,
+      'admin-user-1',
+      { enforceBiometricVerification: false },
+    );
+    expect(adminRes.status).toBe('success');
+    expect(savedLogStore[1].verificationMethod).toBe('NOT_REQUIRED');
+    expect(savedLogStore[1].verificationFallbackReason).toBe('ADMIN_BYPASS');
+  });
 });

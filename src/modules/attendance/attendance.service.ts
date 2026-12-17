@@ -14,6 +14,7 @@ import {
   MoreThanOrEqual,
   Repository,
   DataSource,
+  EntityManager,
 } from 'typeorm';
 import { Employee } from '../employee/entities/employee.entity';
 import {
@@ -498,86 +499,20 @@ export class AttendanceService {
       }
 
       const resolvedPunchType = type as 'check-in' | 'check-out';
-      const isCheckin = resolvedPunchType === 'check-in';
-      const punchTypeValidationEnabled = isCheckin
-        ? settings.enableCheckinValidation
-        : settings.enableCheckoutValidation;
-      const biometricPolicyEnabledForAction =
-        Boolean(settings.enableBiometricVerification) &&
-        Boolean(
-          isCheckin
-            ? settings.requireBiometricOnCheckin
-            : settings.requireBiometricOnCheckout,
-        );
-
-      if (dto.verificationProofToken) {
-        const consumed = await this.verificationService.consumeProofToken(
-          manager,
-          {
-            token: dto.verificationProofToken,
-            userId,
-            organizationId,
-            sessionFingerprint: authContext?.sessionFingerprint,
-            expectedAction: resolvedPunchType,
-          },
-        );
-        verificationMethod = consumed.verificationMethod;
-        verificationStatus = 'VERIFIED';
-        verifiedAt = consumed.verifiedAt;
-        credentialReference = consumed.credentialId;
-        verificationFallbackReason = null;
-      } else if (!biometricPolicyEnabledForAction) {
-        verificationMethod = settings.enableFaceValidation
-          ? 'SELFIE_ONLY'
-          : 'NOT_REQUIRED';
-        verificationStatus = 'NOT_REQUIRED';
-        verificationFallbackReason = 'POLICY_DISABLED';
-      } else if (!punchTypeValidationEnabled) {
-        verificationMethod = 'NOT_REQUIRED';
-        verificationStatus = 'NOT_REQUIRED';
-        verificationFallbackReason = 'POLICY_EXCEPTION';
-      } else if (dto.fallbackProofToken) {
-        const consumedFallback =
-          await this.verificationService.consumeFallbackProofToken(manager, {
-            token: dto.fallbackProofToken,
-            userId,
-            organizationId,
-            sessionFingerprint: authContext?.sessionFingerprint,
-            expectedAction: resolvedPunchType,
-          });
-        if (!photoFile) {
-          throw new BadRequestException(
-            'A selfie photo is required when falling back from biometric verification.',
-          );
-        }
-        verificationMethod = 'SELFIE_ONLY';
-        verificationStatus = 'FALLBACK_SELFIE';
-        verifiedAt = null;
-        credentialReference = null;
-        verificationFallbackReason = consumedFallback.fallbackReason;
-      } else {
-        const activeException =
-          await this.verificationService.getActiveBiometricException(
-            organizationId,
-            userId,
-          );
-        if (activeException) {
-          if (settings.enableFaceValidation && !photoFile) {
-            throw new BadRequestException(
-              'A selfie photo is required to complete HR-exempt attendance.',
-            );
-          }
-          verificationMethod = photoFile ? 'SELFIE_ONLY' : 'NOT_REQUIRED';
-          verificationStatus = 'FALLBACK_SELFIE';
-          verifiedAt = null;
-          credentialReference = activeException.id;
-          verificationFallbackReason = 'HR_AUTHORIZED_EXCEPTION';
-        } else {
-          throw new ForbiddenException(
-            'Biometric or server-authorized fallback proof is required before punching.',
-          );
-        }
-      }
+      const resolved = await this.resolvePunchVerification(manager, {
+        dto,
+        settings,
+        photoFile,
+        userId,
+        organizationId,
+        punchType: resolvedPunchType,
+        sessionFingerprint: authContext?.sessionFingerprint,
+      });
+      verificationMethod = resolved.verificationMethod;
+      verificationStatus = resolved.verificationStatus;
+      verifiedAt = resolved.verifiedAt;
+      credentialReference = resolved.credentialReference;
+      verificationFallbackReason = resolved.verificationFallbackReason;
     });
 
     // 2️⃣ Respect check-in / check-out specific validation toggles.
@@ -968,10 +903,143 @@ export class AttendanceService {
    * with a specific type (check-in or check-out) for any employee in their organization.
    * This bypasses the automatic punch type determination and validation rules.
    */
+  private async resolvePunchVerification(
+    manager: EntityManager,
+    params: {
+      dto: { verificationProofToken?: string; fallbackProofToken?: string };
+      settings: AttendanceSettings;
+      photoFile?: Express.Multer.File;
+      userId: string;
+      organizationId: string;
+      punchType: 'check-in' | 'check-out';
+      sessionFingerprint?: string;
+    },
+  ): Promise<{
+    verificationMethod: AttendanceVerificationMethod;
+    verificationStatus: AttendanceVerificationStatus;
+    verifiedAt: Date | null;
+    credentialReference: string | null;
+    verificationFallbackReason: string | null;
+  }> {
+    const {
+      dto,
+      settings,
+      photoFile,
+      userId,
+      organizationId,
+      punchType,
+      sessionFingerprint,
+    } = params;
+    const isCheckin = punchType === 'check-in';
+    const punchTypeValidationEnabled = isCheckin
+      ? settings.enableCheckinValidation
+      : settings.enableCheckoutValidation;
+    const biometricPolicyEnabledForAction =
+      Boolean(settings.enableBiometricVerification) &&
+      Boolean(
+        isCheckin
+          ? settings.requireBiometricOnCheckin
+          : settings.requireBiometricOnCheckout,
+      );
+
+    if (dto.verificationProofToken) {
+      const consumed = await this.verificationService.consumeProofToken(
+        manager,
+        {
+          token: dto.verificationProofToken,
+          userId,
+          organizationId,
+          sessionFingerprint,
+          expectedAction: punchType,
+        },
+      );
+      return {
+        verificationMethod: consumed.verificationMethod,
+        verificationStatus: 'VERIFIED',
+        verifiedAt: consumed.verifiedAt,
+        credentialReference: consumed.credentialId,
+        verificationFallbackReason: null,
+      };
+    }
+
+    if (!biometricPolicyEnabledForAction) {
+      return {
+        verificationMethod: settings.enableFaceValidation
+          ? 'SELFIE_ONLY'
+          : 'NOT_REQUIRED',
+        verificationStatus: 'NOT_REQUIRED',
+        verifiedAt: null,
+        credentialReference: null,
+        verificationFallbackReason: 'POLICY_DISABLED',
+      };
+    }
+
+    if (!punchTypeValidationEnabled) {
+      return {
+        verificationMethod: 'NOT_REQUIRED',
+        verificationStatus: 'NOT_REQUIRED',
+        verifiedAt: null,
+        credentialReference: null,
+        verificationFallbackReason: 'POLICY_EXCEPTION',
+      };
+    }
+
+    if (dto.fallbackProofToken) {
+      const consumedFallback =
+        await this.verificationService.consumeFallbackProofToken(manager, {
+          token: dto.fallbackProofToken,
+          userId,
+          organizationId,
+          sessionFingerprint,
+          expectedAction: punchType,
+        });
+      if (!photoFile) {
+        throw new BadRequestException(
+          'A selfie photo is required when falling back from biometric verification.',
+        );
+      }
+      return {
+        verificationMethod: 'SELFIE_ONLY',
+        verificationStatus: 'FALLBACK_SELFIE',
+        verifiedAt: null,
+        credentialReference: null,
+        verificationFallbackReason: consumedFallback.fallbackReason,
+      };
+    }
+
+    const activeException =
+      await this.verificationService.getActiveBiometricException(
+        organizationId,
+        userId,
+      );
+    if (activeException) {
+      if (settings.enableFaceValidation && !photoFile) {
+        throw new BadRequestException(
+          'A selfie photo is required to complete HR-exempt attendance.',
+        );
+      }
+      return {
+        verificationMethod: photoFile ? 'SELFIE_ONLY' : 'NOT_REQUIRED',
+        verificationStatus: 'FALLBACK_SELFIE',
+        verifiedAt: null,
+        credentialReference: activeException.id,
+        verificationFallbackReason: 'HR_AUTHORIZED_EXCEPTION',
+      };
+    }
+
+    throw new ForbiddenException(
+      'Biometric or server-authorized fallback proof is required before punching.',
+    );
+  }
+
   async logAttendanceBypass(
     dto: BypassAttendanceLogDto,
     photoFile?: Express.Multer.File,
     actorId?: string,
+    authContext?: {
+      sessionFingerprint?: string;
+      enforceBiometricVerification?: boolean;
+    },
   ): Promise<{
     status: 'success' | 'anomaly';
     data: AttendanceLog;
@@ -1152,6 +1220,35 @@ export class AttendanceService {
       }
     }
 
+    let verificationMethod: AttendanceVerificationMethod = 'NOT_REQUIRED';
+    let verificationStatus: AttendanceVerificationStatus = 'NOT_REQUIRED';
+    let verifiedAt: Date | null = null;
+    let credentialReference: string | null = null;
+    let verificationFallbackReason: string | null = 'ADMIN_BYPASS';
+
+    if (
+      authContext?.enforceBiometricVerification ||
+      dto.verificationProofToken ||
+      dto.fallbackProofToken
+    ) {
+      await this.dataSource.transaction(async (manager) => {
+        const resolved = await this.resolvePunchVerification(manager, {
+          dto,
+          settings,
+          photoFile,
+          userId,
+          organizationId,
+          punchType: explicitType,
+          sessionFingerprint: authContext?.sessionFingerprint,
+        });
+        verificationMethod = resolved.verificationMethod;
+        verificationStatus = resolved.verificationStatus;
+        verifiedAt = resolved.verifiedAt;
+        credentialReference = resolved.credentialReference;
+        verificationFallbackReason = resolved.verificationFallbackReason;
+      });
+    }
+
     // 4️⃣ Save attendance log
     const log: DeepPartial<AttendanceLog> = {
       user: { id: userId },
@@ -1169,11 +1266,11 @@ export class AttendanceService {
         ? { id: dto.biometricDeviceId }
         : undefined,
       deviceInfo: dto.deviceInfo || `Bypass by ${actorId || 'admin'}${reason ? ` - ${reason}` : ''}`,
-      verificationMethod: 'NOT_REQUIRED',
-      verificationStatus: 'NOT_REQUIRED',
-      verifiedAt: null,
-      credentialReference: null,
-      verificationFallbackReason: 'ADMIN_BYPASS',
+      verificationMethod,
+      verificationStatus,
+      verifiedAt,
+      credentialReference,
+      verificationFallbackReason,
       faceMatchScore: match?.score,
       faceVerified: match?.verified,
       anomalyFlag,

@@ -443,9 +443,7 @@ export class AttendanceController {
   }> {
     if (actor) {
       if (actor.organizationId && dto.organizationId !== actor.organizationId) {
-        throw new ForbiddenException(
-          'Access denied: organization mismatch',
-        );
+        throw new ForbiddenException('Access denied: organization mismatch');
       }
       if (actor.userId && dto.userId !== actor.userId) {
         throw new ForbiddenException(
@@ -465,7 +463,9 @@ export class AttendanceController {
   // 🔓 Admin Bypass: Log attendance with explicit punch type
   @Post('bypass')
   @UseInterceptors(FileInterceptor('photo'))
-  @ApiOperation({ summary: 'Admin bypass: Log attendance with explicit punch type' })
+  @ApiOperation({
+    summary: 'Admin bypass: Log attendance with explicit punch type',
+  })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
     description: 'Log attendance with explicit punch type (admin bypass)',
@@ -488,7 +488,10 @@ export class AttendanceController {
         wifiBssid: { type: 'string' },
         biometricDeviceId: { type: 'string', format: 'uuid' },
         deviceInfo: { type: 'string' },
-        reason: { type: 'string', description: 'Reason for bypass entry (audit trail)' },
+        reason: {
+          type: 'string',
+          description: 'Reason for bypass entry (audit trail)',
+        },
         photo: {
           type: 'string',
           format: 'binary',
@@ -504,47 +507,79 @@ export class AttendanceController {
   async logAttendanceBypass(
     @Body() dto: BypassAttendanceLogDto,
     @UploadedFile() photo?: Express.Multer.File,
-    @GetUser() actor?: User,
+    @GetUser() actor?: User & Partial<AuthenticatedAttendanceActor>,
+    @Req() req?: Request,
   ): Promise<{
     status: 'success' | 'anomaly';
     data: AttendanceLog;
     reasons?: string[];
   }> {
+    let hasAdminRole = false;
     // Authorization: support both employee self-service and admin/HR org-wide access
     if (actor) {
       const actorOrgId = actor.organizationId;
-      const actorRoles = (actor as any)?.roles?.map((r: { roleName: string }) => r.roleName) || [];
+      const actorRoles =
+        (actor as { roles?: Array<{ roleName?: string }> })?.roles?.map(
+          (r) => r.roleName || '',
+        ) || [];
 
-      // Check for EMPLOYEE role first (most specific)
-      const isEmployee = actorRoles.some((r: string) => r === 'EMPLOYEE');
+      hasAdminRole = actorRoles.some((r: string) =>
+        ['ADMIN', 'HR', 'ORG_ADMIN', 'SUPER_ADMIN', 'SUPERADMIN'].includes(
+          r.toUpperCase(),
+        ),
+      );
 
-      if (isEmployee) {
+      // Check for EMPLOYEE role first when caller is not Admin/HR
+      const isEmployeeOnly =
+        !hasAdminRole && actorRoles.some((r: string) => r === 'EMPLOYEE');
+
+      if (isEmployeeOnly) {
+        const actorUserId = actor.userId || actor.id;
+        if (actorUserId && dto.userId !== actorUserId) {
+          throw new ForbiddenException(
+            'You can only submit bypass attendance for your own account',
+          );
+        }
         // Employee can only punch for themselves - validate employee record matches
-        const empBelongsToActor = await this.attendanceService.findEmployeeByUserAndOrg(
-          dto.userId,
-          actorOrgId
-        );
+        const empBelongsToActor =
+          await this.attendanceService.findEmployeeByUserAndOrg(
+            dto.userId,
+            actorOrgId,
+          );
         if (!empBelongsToActor) {
-          throw new ForbiddenException('Access denied: employee record does not belong to your organization');
+          throw new ForbiddenException(
+            'Access denied: employee record does not belong to your organization',
+          );
         }
       } else {
-        // Non-employee: check for admin/HR/SUPERADMIN roles
-        const hasAdminRole = actorRoles.some((r: string) =>
-          ['ADMIN', 'HR', 'ORG_ADMIN', 'SUPER_ADMIN'].includes(r.toUpperCase())
-        );
-
         if (!hasAdminRole) {
-          throw new ForbiddenException('Access denied: insufficient permissions');
+          throw new ForbiddenException(
+            'Access denied: insufficient permissions',
+          );
         }
 
         // Admin/HR can punch for any employee in their organization
-        if (dto.organizationId !== actorOrgId) {
+        if (
+          dto.organizationId !== actorOrgId &&
+          !actorRoles.some((r) =>
+            ['SUPER_ADMIN', 'SUPERADMIN'].includes(r.toUpperCase()),
+          )
+        ) {
           throw new ForbiddenException('Access denied: organization mismatch');
         }
-        // SUPERADMIN has full access - no additional org check needed beyond the above
       }
     }
-    return this.attendanceService.logAttendanceBypass(dto, photo, actor?.id);
+    const actorUserId = actor?.userId || actor?.id;
+    const sessionFingerprint = actor
+      ? this.verificationService.extractSessionFingerprint(req, {
+          userId: actorUserId || '',
+          organizationId: actor.organizationId,
+        })
+      : undefined;
+    return this.attendanceService.logAttendanceBypass(dto, photo, actorUserId, {
+      sessionFingerprint,
+      enforceBiometricVerification: actor ? !hasAdminRole : false,
+    });
   }
 
   @Get('today-logs')
