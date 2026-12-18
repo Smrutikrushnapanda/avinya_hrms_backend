@@ -836,12 +836,12 @@ export class AttendanceVerificationService {
     }
 
     if (!verification.verified || !verification.registrationInfo) {
-      throw new UnauthorizedException('WebAuthn registration was not verified');
+      throw new ForbiddenException('WebAuthn registration was not verified');
     }
 
     const { registrationInfo } = verification;
     if (!registrationInfo.userVerified) {
-      throw new UnauthorizedException(
+      throw new ForbiddenException(
         'Device user verification (biometric or screen lock) is required',
       );
     }
@@ -1030,7 +1030,7 @@ export class AttendanceVerificationService {
     });
 
     if (!cred) {
-      throw new UnauthorizedException(
+      throw new ForbiddenException(
         'Registered WebAuthn credential not found for this domain or has been revoked',
       );
     }
@@ -1053,7 +1053,7 @@ export class AttendanceVerificationService {
         requireUserVerification: true,
       });
     } catch (err) {
-      throw new UnauthorizedException(
+      throw new ForbiddenException(
         `WebAuthn verification failed: ${(err as Error).message}`,
       );
     }
@@ -1062,7 +1062,7 @@ export class AttendanceVerificationService {
       !verification.verified ||
       !verification.authenticationInfo.userVerified
     ) {
-      throw new UnauthorizedException(
+      throw new ForbiddenException(
         'WebAuthn user verification did not succeed',
       );
     }
@@ -1070,7 +1070,7 @@ export class AttendanceVerificationService {
     // Replay check on monotonic signature counter when authenticator supports counters
     const newCounter = verification.authenticationInfo.newCounter;
     if (cred.counter > 0 && newCounter <= cred.counter) {
-      throw new UnauthorizedException(
+      throw new ForbiddenException(
         'WebAuthn replay detected (authenticator counter did not advance)',
       );
     }
@@ -1118,8 +1118,9 @@ export class AttendanceVerificationService {
   /**
    * Controlled passkey recovery when an employee's registered WebAuthn
    * credential becomes unavailable (e.g. device replaced or passkeys cleared).
-   * Requires verifying the employee's current account password before revoking
-   * unavailable credentials and issuing fresh registration options.
+   * Requires verifying the employee's current account password before issuing
+   * fresh registration options. Existing credentials remain valid until the
+   * employee explicitly revokes them; cancelling setup must not lock out other devices.
    */
   async recoverWebAuthnCredentials(
     actor: AuthenticatedAttendanceActor,
@@ -1149,30 +1150,8 @@ export class AttendanceVerificationService {
       user.password,
     );
     if (!passwordMatches) {
-      throw new UnauthorizedException('Incorrect account password');
+      throw new ForbiddenException('Incorrect account password');
     }
-
-    const currentRpId = this.resolveOptionalRpId(req);
-
-    const qb = this.credentialRepo
-      .createQueryBuilder()
-      .update(AttendanceAuthCredential)
-      .set({
-        isRevoked: true,
-        revokedAt: new Date(),
-        revokedReason:
-          dto.reason || 'Controlled recovery after password verification',
-      })
-      .where('organization_id = :orgId', { orgId: actor.organizationId })
-      .andWhere('user_id = :userId', { userId: actor.userId })
-      .andWhere('credential_type = :type', { type: 'WEBAUTHN' })
-      .andWhere('is_revoked = false');
-
-    if (currentRpId) {
-      qb.andWhere('rp_id = :rpId', { rpId: currentRpId });
-    }
-
-    const updateResult = await qb.execute();
 
     const registration = await this.generateWebAuthnRegistrationOptions(
       actor,
@@ -1182,7 +1161,7 @@ export class AttendanceVerificationService {
 
     return {
       recovered: true,
-      revokedCount: updateResult.affected ?? 0,
+      revokedCount: 0,
       ...registration,
     };
   }

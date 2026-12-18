@@ -497,7 +497,7 @@ describe('AttendanceVerificationService', () => {
     ]);
   });
 
-  it('requires valid password before revoking unavailable WebAuthn credentials and issuing recovery options', async () => {
+  it('requires valid password for recovery and preserves existing WebAuthn credentials', async () => {
     const passwordHash = await bcrypt.hash('CorrectPass123!', 10);
     userRepo.findOne.mockResolvedValue({
       id: actor.userId,
@@ -512,10 +512,9 @@ describe('AttendanceVerificationService', () => {
         { currentPassword: 'WrongPassword!' },
         { headers: { origin: 'https://avinyahrms.duckdns.org' } } as any,
       ),
-    ).rejects.toThrow(UnauthorizedException);
+    ).rejects.toThrow(ForbiddenException);
 
-    const qb = createMockQueryBuilder(null, 1);
-    credentialRepo.createQueryBuilder.mockReturnValue(qb);
+    credentialRepo.createQueryBuilder.mockClear();
 
     const res = await service.recoverWebAuthnCredentials(
       actor,
@@ -525,7 +524,8 @@ describe('AttendanceVerificationService', () => {
     );
 
     expect(res.recovered).toBe(true);
-    expect(res.revokedCount).toBe(1);
+    expect(res.revokedCount).toBe(0);
+    expect(credentialRepo.createQueryBuilder).not.toHaveBeenCalled();
     expect(res.challengeId).toBeTruthy();
     expect(res.options.challenge).toBeTruthy();
   });

@@ -234,7 +234,7 @@ export class AttendanceVerificationController {
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @ApiOperation({
     summary:
-      'Controlled recovery: verify account password, revoke unavailable WebAuthn credential(s), and issue fresh registration options',
+      'Controlled recovery: verify account password and issue fresh registration options without revoking other credentials',
   })
   async recoverWebAuthn(
     @GetUser() actor: AuthenticatedAttendanceActor,
