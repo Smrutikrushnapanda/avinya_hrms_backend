@@ -85,6 +85,14 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'http://127.0.0.1:3000',
 ];
 
+const DISALLOWED_PUBLIC_RP_IDS = new Set([
+  'vercel.app',
+  'duckdns.org',
+  'netlify.app',
+  'herokuapp.com',
+  'github.io',
+]);
+
 @Injectable()
 export class AttendanceVerificationService {
   private readonly logger = new Logger(AttendanceVerificationService.name);
@@ -188,14 +196,28 @@ export class AttendanceVerificationService {
       );
     }
 
+    const normalizedHostname = parsed.hostname.toLowerCase();
+    if (DISALLOWED_PUBLIC_RP_IDS.has(normalizedHostname)) {
+      throw new ForbiddenException(
+        `Shared domain "${parsed.hostname}" cannot be used as WebAuthn RP ID`,
+      );
+    }
+
     const configuredRpId = (process.env.WEBAUTHN_RP_ID || '').trim();
     let rpID = parsed.hostname;
     if (configuredRpId) {
-      const validDomainMatch =
-        parsed.hostname === configuredRpId ||
-        parsed.hostname.endsWith(`.${configuredRpId}`);
-      if (validDomainMatch) {
-        rpID = configuredRpId;
+      const normalizedConfigured = configuredRpId.toLowerCase();
+      if (DISALLOWED_PUBLIC_RP_IDS.has(normalizedConfigured)) {
+        this.logger.warn(
+          `Ignoring disallowed public suffix WEBAUTHN_RP_ID="${configuredRpId}"; using hostname "${parsed.hostname}" instead`,
+        );
+      } else {
+        const validDomainMatch =
+          normalizedHostname === normalizedConfigured ||
+          normalizedHostname.endsWith(`.${normalizedConfigured}`);
+        if (validDomainMatch) {
+          rpID = configuredRpId;
+        }
       }
     }
 
@@ -211,10 +233,45 @@ export class AttendanceVerificationService {
     const hasOrigin =
       (typeof originHeader === 'string' && originHeader.trim().length > 0) ||
       (Array.isArray(originHeader) && typeof originHeader[0] === 'string');
-    if (!hasOrigin) {
-      return null;
+    if (hasOrigin) {
+      return this.resolveWebAuthnRpAndOrigin(req).rpID;
     }
-    return this.resolveWebAuthnRpAndOrigin(req).rpID;
+
+    // Fallback for same-origin or GET requests where Origin may be omitted: derive
+    // origin safely from Referer so status checks still filter by exact PWA hostname.
+    const refererHeader: unknown = req?.headers?.referer;
+    const referer =
+      typeof refererHeader === 'string'
+        ? refererHeader
+        : Array.isArray(refererHeader) && typeof refererHeader[0] === 'string'
+          ? refererHeader[0]
+          : undefined;
+    if (referer) {
+      try {
+        const refOrigin = new URL(referer).origin;
+        return this.resolveWebAuthnRpAndOrigin({
+          headers: { origin: refOrigin },
+        } as unknown as Request).rpID;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private isUsablePlatformCredential(
+    cred: Pick<
+      AttendanceAuthCredential,
+      'credentialType' | 'isRevoked' | 'transports'
+    >,
+  ): boolean {
+    if (cred.credentialType !== 'WEBAUTHN' || cred.isRevoked) {
+      return false;
+    }
+    if (!Array.isArray(cred.transports) || cred.transports.length === 0) {
+      return true;
+    }
+    return cred.transports.includes('internal');
   }
 
   private assertAdminOrHrActor(actor: AuthenticatedAttendanceActor): void {
@@ -275,9 +332,9 @@ export class AttendanceVerificationService {
     const webauthnCredsAll = credentials
       .filter((c) => c.credentialType === 'WEBAUTHN')
       .map((c) => {
-        const isUsableOnCurrentRpId = currentRpId
-          ? c.rpId === currentRpId
-          : true;
+        const matchesRp = currentRpId ? c.rpId === currentRpId : true;
+        const isUsableOnCurrentRpId =
+          matchesRp && this.isUsablePlatformCredential(c);
         return {
           id: c.id,
           credentialId: c.credentialId,
@@ -286,6 +343,7 @@ export class AttendanceVerificationService {
           backedUp: c.backedUp,
           isSyncedPasskey: Boolean(c.backedUp),
           rpId: c.rpId,
+          transports: c.transports,
           isUsableOnCurrentRpId,
           createdAt: c.createdAt,
           lastUsedAt: c.lastUsedAt,
@@ -711,17 +769,18 @@ export class AttendanceVerificationService {
       userID: Uint8Array.from(Buffer.from(actor.userId, 'utf8')),
       timeout: CHALLENGE_TTL_MS,
       attestationType: 'none',
-      excludeCredentials: existingCreds.map((c) => ({
-        id: c.credentialId,
-        transports: (c.transports || undefined) as
-          | AuthenticatorTransport[]
-          | undefined,
-      })),
+      excludeCredentials: existingCreds
+        .filter((c) => this.isUsablePlatformCredential(c))
+        .map((c) => ({
+          id: c.credentialId,
+          transports: ['internal'] as AuthenticatorTransport[],
+        })),
       authenticatorSelection: {
         authenticatorAttachment: 'platform',
-        residentKey: 'preferred',
+        residentKey: 'required',
         userVerification: 'required',
       },
+      preferredAuthenticatorType: 'localDevice',
     });
 
     const row = this.challengeRepo.create({
@@ -787,6 +846,26 @@ export class AttendanceVerificationService {
       );
     }
 
+    if (
+      dto.response.authenticatorAttachment &&
+      dto.response.authenticatorAttachment !== 'platform'
+    ) {
+      throw new ForbiddenException(
+        'Cross-platform authenticators are not permitted. Register using built-in device biometrics (Face ID, Touch ID, or device lock).',
+      );
+    }
+
+    const reportedTransports = registrationInfo.credential.transports || [];
+    if (
+      reportedTransports.length > 0 &&
+      !reportedTransports.includes('internal')
+    ) {
+      throw new ForbiddenException(
+        'Registered passkey must support internal platform verification on this device',
+      );
+    }
+    const storedPlatformTransports: AuthenticatorTransport[] = ['internal'];
+
     const existing = await this.credentialRepo.findOne({
       where: {
         credentialType: 'WEBAUTHN',
@@ -812,7 +891,7 @@ export class AttendanceVerificationService {
       ? Object.assign(existing, {
           publicKey: publicKeyBase64Url,
           counter: registrationInfo.credential.counter,
-          transports: registrationInfo.credential.transports || null,
+          transports: storedPlatformTransports,
           deviceType: registrationInfo.credentialDeviceType,
           backedUp: registrationInfo.credentialBackedUp,
           aaguid: registrationInfo.aaguid,
@@ -832,7 +911,7 @@ export class AttendanceVerificationService {
           credentialId: registrationInfo.credential.id,
           publicKey: publicKeyBase64Url,
           counter: registrationInfo.credential.counter,
-          transports: registrationInfo.credential.transports || null,
+          transports: storedPlatformTransports,
           deviceType: registrationInfo.credentialDeviceType,
           backedUp: registrationInfo.credentialBackedUp,
           aaguid: registrationInfo.aaguid,
@@ -877,8 +956,11 @@ export class AttendanceVerificationService {
         isRevoked: false,
       },
     });
+    const usableCreds = activeCreds.filter((c) =>
+      this.isUsablePlatformCredential(c),
+    );
 
-    if (activeCreds.length === 0) {
+    if (usableCreds.length === 0) {
       return {
         hasRegisteredCredential: false,
         challengeId: null,
@@ -886,17 +968,21 @@ export class AttendanceVerificationService {
       };
     }
 
-    const options = await generateAuthenticationOptions({
+    const baseOptions = await generateAuthenticationOptions({
       rpID,
       timeout: CHALLENGE_TTL_MS,
-      allowCredentials: activeCreds.map((c) => ({
+      allowCredentials: usableCreds.map((c) => ({
         id: c.credentialId,
-        transports: (c.transports || undefined) as
-          | AuthenticatorTransport[]
-          | undefined,
+        // Strictly restrict transports to 'internal' so iOS Safari / installed PWA
+        // invokes local Face ID / Touch ID instead of the cross-device hybrid QR sheet.
+        transports: ['internal'] as AuthenticatorTransport[],
       })),
       userVerification: 'required',
     });
+    const options = {
+      ...baseOptions,
+      hints: ['client-device' as const],
+    };
 
     const row = this.challengeRepo.create({
       organizationId: actor.organizationId,

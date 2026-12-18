@@ -416,6 +416,85 @@ describe('AttendanceVerificationService', () => {
         headers: { origin: 'https://attacker.example.com' },
       } as any),
     ).toThrow(ForbiddenException);
+
+    // Never allow vercel.app to be used as RP ID even if WEBAUTHN_RP_ID=vercel.app is configured
+    const prevRpId = process.env.WEBAUTHN_RP_ID;
+    process.env.WEBAUTHN_RP_ID = 'vercel.app';
+    try {
+      expect(
+        service.resolveWebAuthnRpAndOrigin({
+          headers: { origin: 'https://avinya-hrms.vercel.app' },
+        } as any),
+      ).toEqual({
+        origin: 'https://avinya-hrms.vercel.app',
+        rpID: 'avinya-hrms.vercel.app',
+        rpName: 'Avinya HRMS',
+      });
+    } finally {
+      if (prevRpId === undefined) delete process.env.WEBAUTHN_RP_ID;
+      else process.env.WEBAUTHN_RP_ID = prevRpId;
+    }
+  });
+
+  it('generates platform-only registration options with required residentKey and client-device hints for authentication', async () => {
+    const regOpts = await service.generateWebAuthnRegistrationOptions(
+      actor,
+      'fp-1',
+      { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any,
+    );
+
+    expect(regOpts.options.rp.id).toBe('avinya-hrms.vercel.app');
+    expect(regOpts.options.authenticatorSelection).toEqual(
+      expect.objectContaining({
+        authenticatorAttachment: 'platform',
+        residentKey: 'required',
+        requireResidentKey: true,
+        userVerification: 'required',
+      }),
+    );
+    expect(regOpts.options.hints).toContain('client-device');
+
+    // Strips hybrid transport and includes client-device hint on authentication options
+    credentialRepo.find.mockResolvedValue([
+      {
+        id: 'cred-1',
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+        credentialId: 'c3RyaXAtdHJhbnNwb3J0',
+        rpId: 'avinya-hrms.vercel.app',
+        transports: ['internal', 'hybrid'],
+        isRevoked: false,
+      },
+      {
+        id: 'cred-cross-device-only',
+        organizationId: actor.organizationId,
+        userId: actor.userId,
+        credentialType: 'WEBAUTHN',
+        credentialId: 'Y3Jvc3MtZGV2aWNlLW9ubHk',
+        rpId: 'avinya-hrms.vercel.app',
+        transports: ['hybrid'],
+        isRevoked: false,
+      },
+    ]);
+
+    const authOpts = await service.generateWebAuthnAuthenticationOptions(
+      actor,
+      'fp-1',
+      { action: 'check-in' },
+      { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any,
+    );
+
+    expect(authOpts.hasRegisteredCredential).toBe(true);
+    expect(authOpts.options?.rpId).toBe('avinya-hrms.vercel.app');
+    expect(authOpts.options?.hints).toEqual(['client-device']);
+    expect(authOpts.options?.allowCredentials).toEqual([
+      {
+        id: 'c3RyaXAtdHJhbnNwb3J0',
+        type: 'public-key',
+        transports: ['internal'],
+      },
+    ]);
   });
 
   it('requires valid password before revoking unavailable WebAuthn credentials and issuing recovery options', async () => {
