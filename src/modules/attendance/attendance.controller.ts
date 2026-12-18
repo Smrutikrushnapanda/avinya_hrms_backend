@@ -63,6 +63,7 @@ import { UploadAttendancePhotoDto } from './dto';
 import { StorageService } from './storage.service';
 import { GetUser } from '../auth-core/decorators/get-user.decorator';
 import { User } from '../auth-core/entities/user.entity';
+import { JwtPayload } from '../auth-core/dto/auth.dto';
 
 @ApiTags('Attendance')
 @Controller('attendance')
@@ -757,7 +758,10 @@ export class AttendanceController {
 
   @Post('break/toggle')
   @ApiOperation({ summary: 'Toggle break state for a checked-in employee' })
-  async toggleBreak(@Body() dto: ToggleBreakDto) {
+  async toggleBreak(@Body() dto: ToggleBreakDto, @GetUser() actor: JwtPayload) {
+    if (!actor || actor.organizationId !== dto.organizationId || actor.userId !== dto.userId) {
+      throw new ForbiddenException('You can only toggle your own break');
+    }
     return this.attendanceService.toggleBreakStatus(dto);
   }
 
@@ -786,7 +790,17 @@ export class AttendanceController {
       'Get all employees currently on break for live admin dashboard widgets/charts',
   })
   @ApiQuery({ name: 'organizationId', type: 'string', required: true })
-  async getLiveBreakOverview(@Query('organizationId') organizationId: string) {
+  async getLiveBreakOverview(
+    @Query('organizationId') organizationId: string,
+    @GetUser() actor: JwtPayload,
+  ) {
+    const roles = actor?.roles?.map((role) => role.roleName) ?? [];
+    const isSuperadmin = roles.some((role) => role === 'SUPERADMIN' || role === 'SUPER_ADMIN');
+    if (!isSuperadmin &&
+        (!actor || actor.organizationId !== organizationId ||
+          !roles.some((role) => role === 'ADMIN' || role === 'HR'))) {
+      throw new ForbiddenException('Access denied to live break overview');
+    }
     return this.attendanceService.getLiveBreakOverview(organizationId);
   }
 

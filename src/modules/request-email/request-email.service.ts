@@ -770,7 +770,9 @@ export class RequestEmailService implements OnModuleInit {
     }
   }
 
-  @Cron('*/10 * * * * *')
+  // New deliveries dispatch immediately; this worker reconciles pending
+  // and failed deliveries. Avoid idle DB churn and overlapping retry scans.
+  @Cron('*/30 * * * * *', { waitForCompletion: true })
   async processPending() {
     try {
       await this.ensureSchema();

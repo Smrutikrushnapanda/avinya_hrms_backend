@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import {
@@ -67,9 +68,11 @@ import { WfhActivityLog } from '../wfh-monitoring/entities/wfh-activity-log.enti
 import { Timeslip } from '../workflow/timeslip/entities/timeslip.entity';
 import { LeaveService } from '../leave/leave.service';
 import { AttendanceCalculationService } from './attendance-calculation.service';
+import { resolveAttendanceDisplayStatus } from './attendance-display-status';
 import { Cron } from '@nestjs/schedule';
 import { Organization } from '../auth-core/entities/organization.entity';
 import { OrganizationTimezoneService } from '../../shared/organization-timezone.service';
+import { MessageGateway } from '../message/message.gateway';
 
 type WorkingDayRuleSource = {
   workingDays?: number[] | null;
@@ -136,6 +139,7 @@ export class AttendanceService {
     private readonly attendanceCalculation: AttendanceCalculationService,
     private readonly timezoneService: OrganizationTimezoneService,
     private readonly verificationService: AttendanceVerificationService,
+    @Optional() private readonly messageGateway?: MessageGateway,
   ) {}
 
   async findEmployeeByUserAndOrg(userId: string, organizationId: string) {
@@ -880,6 +884,9 @@ export class AttendanceService {
       }
     });
 
+    // The committed log (including check-out while on break) invalidates
+    // the live snapshot. Rejected/anomalous logs cannot change live state.
+    if (!anomalyFlag) this.messageGateway?.emitAttendanceChanged?.(organizationId, userId, saved.type !== 'check-in');
     // 6️⃣ Respond to frontend
     const responseData = {
       ...saved,
@@ -1462,6 +1469,7 @@ export class AttendanceService {
       }
     });
 
+    if (!anomalyFlag) this.messageGateway?.emitAttendanceChanged?.(organizationId, userId, saved.type !== 'check-in');
     // 6️⃣ Respond to frontend
     const responseData = {
       ...saved,
@@ -1607,26 +1615,8 @@ export class AttendanceService {
               .filter(Boolean)
               .join(' ');
 
-        // Use stored completionStatus for the virtual 'incomplete-hours' display.
-        // Legacy records without completionStatus fall back to the old heuristic.
-        const hasBothPunches = Boolean(att.inTime) && Boolean(att.outTime);
         const workedMinutes = att.workingMinutes ?? 0;
-        const isAnomalyPending =
-          (att.status as string) === 'pending' && att.anomalyFlag === true;
-        const legacyIncompleteHours =
-          !att.completionStatus &&
-          (att.status === 'absent' || att.status === 'half-day') &&
-          hasBothPunches &&
-          workedMinutes > 0 &&
-          workedMinutes < 60;
-
-        const displayStatus = isAnomalyPending
-          ? 'incomplete-hours'
-          : att.completionStatus === 'incomplete-hours'
-            ? 'incomplete-hours'
-            : legacyIncompleteHours
-              ? 'incomplete-hours'
-              : att.status;
+        const displayStatus = resolveAttendanceDisplayStatus(att);
 
         return {
           userId: att.user?.id ?? null,
@@ -2158,6 +2148,7 @@ export class AttendanceService {
     });
     const saved = await this.attendanceLogRepo.save(created);
 
+    this.messageGateway?.emitAttendanceChanged?.(dto.organizationId, dto.userId);
     return {
       status: 'success',
       action,
@@ -2350,6 +2341,10 @@ export class AttendanceService {
     {
       date: string;
       status: Attendance['status'] | 'absent' | 'pending';
+      displayStatus: string;
+      completionStatus: Attendance['completionStatus'];
+      punctualityStatus: Attendance['punctualityStatus'];
+      tripType: string | null;
       isSunday: boolean;
       isHoliday: boolean;
       holidayName?: string;
@@ -2496,6 +2491,10 @@ export class AttendanceService {
     const results: {
       date: string;
       status: Attendance['status'] | 'absent' | 'pending';
+      displayStatus: string;
+      completionStatus: Attendance['completionStatus'];
+      punctualityStatus: Attendance['punctualityStatus'];
+      tripType: string | null;
       isSunday: boolean;
       isHoliday: boolean;
       holidayName?: string;
@@ -2555,6 +2554,12 @@ export class AttendanceService {
       results.push({
         date: dateStr,
         status,
+        // Keep raw status for existing calendar/payroll/report consumers,
+        // and expose the same display status and metadata as the admin list.
+        displayStatus: attendanceEntry ? resolveAttendanceDisplayStatus(attendanceEntry) : status,
+        completionStatus: attendanceEntry?.completionStatus ?? null,
+        punctualityStatus: attendanceEntry?.punctualityStatus ?? null,
+        tripType: attendanceEntry?.tripType ?? null,
         isSunday,
         isHoliday: !!holidayInfo,
         holidayName: holidayInfo?.name,

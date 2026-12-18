@@ -177,6 +177,14 @@ export class WfhService {
         message: `Your WFH request has been auto-approved`,
         requestId: request.id,
       });
+      // The live monitor's eligibility list changes after an auto-approval.
+      if (this.messageGateway.emitWfhActivityChanged) {
+        const employee = await this.employeeRepo.findOne({
+          where: { userId },
+          select: ['organizationId'],
+        }).catch(() => null);
+        if (employee?.organizationId) this.messageGateway.emitWfhActivityChanged(employee.organizationId);
+      }
 
       return request;
     }
@@ -407,6 +415,7 @@ export class WfhService {
         message: `Your WFH request has been approved`,
         requestId: request.id,
       });
+      this.messageGateway.emitWfhActivityChanged?.(request.user.organizationId);
       await this.messageService.createMessage(approverId, {
         organizationId: request.user.organizationId,
         recipientUserIds: [request.user.id],
@@ -519,6 +528,7 @@ export class WfhService {
         message: `Your WFH request has been approved`,
         requestId: request.id,
       });
+      this.messageGateway.emitWfhActivityChanged?.(request.user.organizationId);
       await this.messageService.createMessage(approverId, {
         organizationId: request.user.organizationId,
         recipientUserIds: [userId],
@@ -1141,7 +1151,9 @@ export class WfhService {
       });
     }
 
-    return this.workArrangementRepo.save(arrangement);
+    const saved = await this.workArrangementRepo.save(arrangement);
+    this.messageGateway.emitWfhActivityChanged?.(employee.organization.id);
+    return saved;
   }
 
   async getEmployeeWorkArrangement(
@@ -1256,6 +1268,7 @@ export class WfhService {
   ): Promise<EmployeeWorkArrangement> {
     const arrangement = await this.workArrangementRepo.findOne({
       where: { user: { id: userId } },
+      relations: ['organization'],
     });
     if (!arrangement) {
       throw new NotFoundException(
@@ -1270,12 +1283,15 @@ export class WfhService {
       arrangement.autoApproveWfh = dto.autoApproveWfh;
     if (dto.isActive !== undefined) arrangement.isActive = dto.isActive;
 
-    return this.workArrangementRepo.save(arrangement);
+    const saved = await this.workArrangementRepo.save(arrangement);
+    if (arrangement.organization?.id) this.messageGateway.emitWfhActivityChanged?.(arrangement.organization.id);
+    return saved;
   }
 
   async deleteEmployeeWorkArrangement(userId: string): Promise<void> {
     const arrangement = await this.workArrangementRepo.findOne({
       where: { user: { id: userId } },
+      relations: ['organization'],
     });
     if (!arrangement) {
       throw new NotFoundException(
@@ -1283,6 +1299,7 @@ export class WfhService {
       );
     }
     await this.workArrangementRepo.remove(arrangement);
+    if (arrangement.organization?.id) this.messageGateway.emitWfhActivityChanged?.(arrangement.organization.id);
   }
 
   async checkWfhLimit(

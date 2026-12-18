@@ -30,6 +30,7 @@ import { WfhRequest, EmployeeWorkArrangement } from '../wfh/entities';
 import { WfhActivityLog } from '../wfh-monitoring/entities/wfh-activity-log.entity';
 import { Timeslip } from '../workflow/timeslip/entities/timeslip.entity';
 import { LeaveModule } from '../leave/leave.module';
+import { MessageModule } from '../message/message.module';
 
 @Module({
   imports: [
@@ -55,6 +56,7 @@ import { LeaveModule } from '../leave/leave.module';
       Timeslip,
     ]),
     forwardRef(() => LeaveModule),
+    MessageModule,
   ],
   controllers: [AttendanceController, AttendanceVerificationController],
   providers: [

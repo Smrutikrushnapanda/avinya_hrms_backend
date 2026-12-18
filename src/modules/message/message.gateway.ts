@@ -6,6 +6,7 @@ import {
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
+import { Logger } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -28,6 +29,7 @@ import { ChatConversation } from '../chat/entities/chat-conversation.entity';
 export class MessageGateway
   implements OnGatewayConnection, OnGatewayDisconnect
 {
+  private readonly logger = new Logger(MessageGateway.name);
   @WebSocketServer()
   server: Server;
 
@@ -66,7 +68,15 @@ export class MessageGateway
 
       const userId = payload?.userId;
       const orgId = payload?.organizationId;
-      const roles = payload?.roles as string[] | undefined;
+      // JWT roles are normally objects ({ id, roleName }); older tokens
+      // may contain strings. Only signed roles can authorize these rooms.
+      const roles: string[] = Array.isArray(payload?.roles)
+        ? payload.roles
+            .map((role: string | { roleName?: string }) =>
+              typeof role === 'string' ? role : role?.roleName,
+            )
+            .filter((role: unknown): role is string => typeof role === 'string')
+        : [];
       if (!userId) {
         client.disconnect(true);
         return;
@@ -75,6 +85,13 @@ export class MessageGateway
       client.join(`user:${userId}`);
       if (orgId) {
         client.join(`org:${orgId}`);
+        client.join(`attendance-user:${orgId}:${userId}`);
+        if (roles.some((role) => ['ADMIN', 'HR', 'SUPERADMIN', 'SUPER_ADMIN'].includes(role))) {
+          client.join(`attendance-admin:${orgId}`);
+        }
+        if (roles.some((role) => ['ADMIN', 'MANAGER'].includes(role))) {
+          client.join(`wfh-admin:${orgId}`);
+        }
       }
       this.socketIndex.set(client.id, { userId, orgId, roles });
       const existing = this.userConnections.get(userId);
@@ -234,5 +251,29 @@ export class MessageGateway
     this.server.to(`user:${userId}`).emit('chat:unread-sync', {
       totalUnread,
     });
+  }
+
+  // Invalidation signals contain no employee identity or attendance data.
+  // Clients re-read the guarded REST endpoint for the authoritative snapshot.
+  emitAttendanceChanged(organizationId: string, userId: string, affectsLiveBreak = true) {
+    if (!this.server || !organizationId || !userId) return;
+    try {
+      if (affectsLiveBreak) {
+        this.server.to(`attendance-admin:${organizationId}`).emit('attendance:changed', { organizationId });
+      }
+      this.server.to(`attendance-user:${organizationId}:${userId}`).emit('attendance:own-changed', { organizationId });
+    } catch {
+      // Realtime delivery must not turn a committed attendance write into a failed response.
+      this.logger.warn('Attendance realtime invalidation could not be delivered');
+    }
+  }
+
+  emitWfhActivityChanged(organizationId: string) {
+    if (!this.server || !organizationId) return;
+    try {
+      this.server.to(`wfh-admin:${organizationId}`).emit('wfh:activity-changed', { organizationId });
+    } catch {
+      this.logger.warn('WFH realtime invalidation could not be delivered');
+    }
   }
 }

@@ -54,6 +54,7 @@ describe('AttendanceService biometric policy enforcement', () => {
     };
 
     const attendanceLogRepo: any = {
+      find: jest.fn().mockResolvedValue(overrides?.existingLogs || []),
       findOne: jest.fn().mockResolvedValue(null),
       create: jest.fn((data) => ({ id: 'log-1', ...data })),
       save: jest.fn(async (data) => {
@@ -110,6 +111,7 @@ describe('AttendanceService biometric policy enforcement', () => {
       })),
     };
 
+    const messageGateway = { emitAttendanceChanged: jest.fn() };
     const service = new AttendanceService(
       dataSource,
       attendanceLogRepo,
@@ -133,9 +135,10 @@ describe('AttendanceService biometric policy enforcement', () => {
       attendanceCalculation,
       { getOrganizationTimezone: jest.fn().mockResolvedValue('Asia/Kolkata') } as any,
       verificationService,
+      messageGateway as any,
     );
 
-    return { service, savedLogStore, verificationService };
+    return { service, savedLogStore, verificationService, messageGateway };
   }
 
   const baseDto: any = {
@@ -146,7 +149,7 @@ describe('AttendanceService biometric policy enforcement', () => {
   };
 
   it('allows punch with NOT_REQUIRED when biometric verification is disabled by admin', async () => {
-    const { service, savedLogStore } = buildService({
+    const { service, savedLogStore, messageGateway } = buildService({
       settings: { enableBiometricVerification: false },
     });
 
@@ -155,6 +158,19 @@ describe('AttendanceService biometric policy enforcement', () => {
     expect(savedLogStore[0].verificationMethod).toBe('NOT_REQUIRED');
     expect(savedLogStore[0].verificationStatus).toBe('NOT_REQUIRED');
     expect(savedLogStore[0].verificationFallbackReason).toBe('POLICY_DISABLED');
+    expect(messageGateway.emitAttendanceChanged).toHaveBeenCalledTimes(1);
+    expect(messageGateway.emitAttendanceChanged).toHaveBeenCalledWith(orgId, userId, false);
+  });
+
+  it('notifies live break viewers after a successful break write', async () => {
+    const { service, savedLogStore, messageGateway } = buildService({
+      existingLogs: [{ type: 'check-in', timestamp: new Date(baseDto.timestamp) }],
+    });
+    const result = await service.toggleBreakStatus(baseDto);
+    expect(result.action).toBe('break-start');
+    expect(savedLogStore[0].type).toBe('break-start');
+    expect(messageGateway.emitAttendanceChanged).toHaveBeenCalledTimes(1);
+    expect(messageGateway.emitAttendanceChanged).toHaveBeenCalledWith(orgId, userId);
   });
 
   it('rejects punch when biometric verification is required and neither proof nor valid fallback is provided', async () => {

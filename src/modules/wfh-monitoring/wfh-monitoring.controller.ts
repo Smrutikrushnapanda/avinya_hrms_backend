@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  Optional,
   Post,
   Query,
   UseGuards,
@@ -21,6 +22,7 @@ import { Roles } from '../auth-core/decorators/roles.decorator';
 import { GetUser } from '../auth-core/decorators/get-user.decorator';
 import { JwtPayload } from '../auth-core/dto/auth.dto';
 import { RequireProPlan } from '../pricing/decorators/require-plan-types.decorator';
+import { MessageGateway } from '../message/message.gateway';
 
 @Controller('wfh-monitoring')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -29,6 +31,7 @@ export class WfhMonitoringController {
     private readonly service: WfhMonitoringService,
     @InjectRepository(Employee)
     private readonly employeeRepo: Repository<Employee>,
+    @Optional() private readonly messageGateway?: MessageGateway,
   ) {}
 
   private async assertEmployeeInSameOrg(
@@ -104,20 +107,26 @@ export class WfhMonitoringController {
 
   @Post('app-activity')
   @RequireProPlan()
-  logAppActivity(@GetUser() user: JwtPayload, @Body() dto: LogAppActivityDto) {
-    return this.service.logAppActivity(user.userId, user.organizationId, dto);
+  async logAppActivity(@GetUser() user: JwtPayload, @Body() dto: LogAppActivityDto) {
+    const result = await this.service.logAppActivity(user.userId, user.organizationId, dto);
+    if (result.accepted > 0) this.messageGateway?.emitWfhActivityChanged(user.organizationId);
+    return result;
   }
 
   @Post('session/start')
   @RequireProPlan()
-  startSession(@GetUser() user: JwtPayload) {
-    return this.service.startSession(user.userId);
+  async startSession(@GetUser() user: JwtPayload) {
+    const result = await this.service.startSession(user.userId);
+    this.messageGateway?.emitWfhActivityChanged(user.organizationId);
+    return result;
   }
 
   @Post('session/end')
   @RequireProPlan()
-  endSession(@GetUser() user: JwtPayload) {
-    return this.service.endSession(user.userId);
+  async endSession(@GetUser() user: JwtPayload) {
+    const result = await this.service.endSession(user.userId);
+    this.messageGateway?.emitWfhActivityChanged(user.organizationId);
+    return result;
   }
 
   @Get('app-summary')
