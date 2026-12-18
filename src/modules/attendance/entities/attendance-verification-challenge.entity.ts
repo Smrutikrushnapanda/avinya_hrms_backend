@@ -39,6 +39,9 @@ export class AttendanceVerificationChallenge {
   @Column({ name: 'expires_at', type: 'timestamptz' })
   expiresAt: Date;
 
+  @Column({ name: 'enrollment_request_id', type: 'uuid', nullable: true })
+  enrollmentRequestId: string | null;
+
   @Column({ name: 'consumed_at', type: 'timestamptz', nullable: true })
   consumedAt: Date | null;
 

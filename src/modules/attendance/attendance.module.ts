@@ -10,6 +10,7 @@ import {
   Branch,
   AttendanceShift,
   AttendanceAuthCredential,
+  AttendancePasskeyEnrollmentRequest,
   AttendanceVerificationChallenge,
   AttendanceBiometricException,
 } from './entities';
@@ -43,6 +44,7 @@ import { MessageModule } from '../message/message.module';
       Branch,
       AttendanceShift,
       AttendanceAuthCredential,
+      AttendancePasskeyEnrollmentRequest,
       AttendanceVerificationChallenge,
       AttendanceBiometricException,
       LeaveRequest,

@@ -9,3 +9,5 @@ export * from './attendance-verification.types';
 export * from './attendance-auth-credential.entity';
 export * from './attendance-verification-challenge.entity';
 export * from './attendance-biometric-exception.entity';
+
+export * from './attendance-passkey-enrollment-request.entity';

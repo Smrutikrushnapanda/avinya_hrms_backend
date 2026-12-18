@@ -19,6 +19,7 @@ export type AttendanceVerificationAction =
 
 export type AttendanceVerificationPurpose =
   | 'WEBAUTHN_REGISTRATION'
+  | 'WEBAUTHN_ENROLLMENT_APPROVAL'
   | 'WEBAUTHN_ATTENDANCE'
   | 'NATIVE_KEY_ATTESTATION'
   | 'NATIVE_BIOMETRIC_ATTENDANCE'

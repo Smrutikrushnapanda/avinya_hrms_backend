@@ -25,7 +25,7 @@ import { LeaveApprovalAssignment } from 'src/modules/leave/entities/leave-approv
 import { WfhApprovalAssignment } from 'src/modules/wfh/entities/wfh-approval-assignment.entity';
 import { UserPushToken } from '../entities/user-push-token.entity';
 import * as bcrypt from 'bcrypt';
-import { randomInt } from 'crypto';
+import { randomInt, randomUUID } from 'crypto';
 import { StorageService } from 'src/modules/attendance/storage.service';
 import { getFullName } from 'src/shared/name.util';
 import { MailService } from 'src/modules/mail/mail.service';
@@ -90,7 +90,7 @@ export class AuthService {
     };
 
     return {
-      access_token: this.jwtService.sign(payload),
+      access_token: this.jwtService.sign(payload, { jwtid: randomUUID() }),
     };
   }
 

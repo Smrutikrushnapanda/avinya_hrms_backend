@@ -100,6 +100,10 @@ export class NativeBiometricVerifyDto {
 }
 
 export class WebAuthnRegisterOptionsDto {
+  @ApiProperty({ description: 'Approved enrollment request UUID for the current session' })
+  @IsUUID()
+  enrollmentRequestId: string;
+
   @ApiPropertyOptional({ description: 'Non-sensitive browser/device label' })
   @IsOptional()
   @IsString()
@@ -146,11 +150,17 @@ export class WebAuthnAuthVerifyDto {
 export class WebAuthnRecoverDto {
   @ApiProperty({
     description:
-      'Employee account password to authorize revoking an unavailable WebAuthn passkey and issuing fresh registration options',
+      'Employee account password to request passkey enrollment approval',
   })
   @IsString()
   @IsNotEmpty()
   currentPassword: string;
+
+  @ApiPropertyOptional({ description: 'Browser/device label for HR review' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  deviceLabel?: string;
 
   @ApiPropertyOptional({ description: 'Optional reason for recovery' })
   @IsOptional()

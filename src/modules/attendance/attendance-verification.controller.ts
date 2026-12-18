@@ -6,6 +6,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -143,12 +144,12 @@ export class AttendanceVerificationController {
     @Req() req: Request,
     @Body() dto: WebAuthnRegisterOptionsDto,
   ) {
-    void dto;
-    const fp = this.verificationService.extractSessionFingerprint(req, actor);
+    const fp = this.verificationService.extractSessionFingerprint(req);
     return this.verificationService.generateWebAuthnRegistrationOptions(
       actor,
       fp,
       req,
+      dto.enrollmentRequestId,
     );
   }
 
@@ -159,7 +160,7 @@ export class AttendanceVerificationController {
     @Req() req: Request,
     @Body() dto: WebAuthnRegisterVerifyDto,
   ) {
-    const fp = this.verificationService.extractSessionFingerprint(req, actor);
+    const fp = this.verificationService.extractSessionFingerprint(req);
     return this.verificationService.verifyWebAuthnRegistration(
       actor,
       fp,
@@ -213,7 +214,7 @@ export class AttendanceVerificationController {
   }
 
   @Delete('webauthn/credentials/:id')
-  @ApiOperation({ summary: 'Revoke a registered WebAuthn credential' })
+  @ApiOperation({ summary: 'HR/Admin: revoke one registered WebAuthn credential' })
   async revokeWebAuthnCredentialDelete(
     @GetUser() actor: AuthenticatedAttendanceActor,
     @Param('id', ParseUUIDPipe) id: string,
@@ -222,7 +223,7 @@ export class AttendanceVerificationController {
   }
 
   @Post('webauthn/credentials/:id/revoke')
-  @ApiOperation({ summary: 'Revoke a registered WebAuthn credential' })
+  @ApiOperation({ summary: 'HR/Admin: revoke one registered WebAuthn credential' })
   async revokeWebAuthnCredentialPost(
     @GetUser() actor: AuthenticatedAttendanceActor,
     @Param('id', ParseUUIDPipe) id: string,
@@ -234,20 +235,57 @@ export class AttendanceVerificationController {
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @ApiOperation({
     summary:
-      'Controlled recovery: verify account password and issue fresh registration options without revoking other credentials',
+      'Request passkey enrollment approval after HRMS password verification',
   })
   async recoverWebAuthn(
     @GetUser() actor: AuthenticatedAttendanceActor,
     @Req() req: Request,
     @Body() dto: WebAuthnRecoverDto,
   ) {
-    const fp = this.verificationService.extractSessionFingerprint(req, actor);
+    const fp = this.verificationService.extractSessionFingerprint(req);
     return this.verificationService.recoverWebAuthnCredentials(
       actor,
       fp,
       dto,
       req,
     );
+  }
+
+  @Get('webauthn/enrollment-requests')
+  async listMyEnrollments(@GetUser() actor: AuthenticatedAttendanceActor, @Req() req: Request) {
+    return this.verificationService.listMyPasskeyEnrollmentRequests(actor, this.verificationService.extractSessionFingerprint(req));
+  }
+
+  @Post('webauthn/enrollment-requests/:id/approval/options')
+  async enrollmentApprovalOptions(@GetUser() actor: AuthenticatedAttendanceActor, @Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
+    return this.verificationService.generatePasskeyApprovalOptions(actor, this.verificationService.extractSessionFingerprint(req), id, req);
+  }
+
+  @Post('webauthn/enrollment-requests/:id/approval/verify')
+  async enrollmentApprovalVerify(@GetUser() actor: AuthenticatedAttendanceActor, @Req() req: Request, @Param('id', ParseUUIDPipe) id: string, @Body() dto: WebAuthnAuthVerifyDto) {
+    return this.verificationService.verifyPasskeyEnrollmentApproval(actor, this.verificationService.extractSessionFingerprint(req), id, {
+      challengeId: dto.challengeId, response: dto.response as unknown as AuthenticationResponseJSON,
+    }, req);
+  }
+
+  @Get('webauthn/admin/enrollment-requests')
+  async listAdminEnrollments(@GetUser() actor: AuthenticatedAttendanceActor) {
+    return this.verificationService.listAdminPasskeyEnrollmentRequests(actor);
+  }
+
+  @Post('webauthn/admin/enrollment-requests/:id/approve')
+  async approveEnrollment(@GetUser() actor: AuthenticatedAttendanceActor, @Param('id', ParseUUIDPipe) id: string) {
+    return this.verificationService.reviewPasskeyEnrollmentRequest(actor, id, true);
+  }
+
+  @Post('webauthn/admin/enrollment-requests/:id/reject')
+  async rejectEnrollment(@GetUser() actor: AuthenticatedAttendanceActor, @Param('id', ParseUUIDPipe) id: string) {
+    return this.verificationService.reviewPasskeyEnrollmentRequest(actor, id, false);
+  }
+
+  @Get('webauthn/admin/credentials')
+  async listAdminCredentials(@GetUser() actor: AuthenticatedAttendanceActor, @Query('page') page?: string) {
+    return this.verificationService.listAdminPasskeyCredentials(actor, Number(page || 1));
   }
 
   @Post('fallback/authorize')

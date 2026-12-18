@@ -7,7 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, Repository } from 'typeorm';
+import { EntityManager, In, MoreThan, Repository } from 'typeorm';
 import * as crypto from 'crypto';
 import * as bcrypt from 'bcrypt';
 import type { Request } from 'express';
@@ -26,6 +26,7 @@ import type {
 } from '@simplewebauthn/server';
 import {
   AttendanceAuthCredential,
+  AttendancePasskeyEnrollmentRequest,
   AttendanceBiometricException,
   AttendanceSettings,
   AttendanceVerificationChallenge,
@@ -49,6 +50,7 @@ interface RawChallengeRow {
   action: AttendanceVerificationAction;
   challenge: string;
   expires_at: string | Date;
+  enrollment_request_id?: string | null;
   consumed_at: string | Date | null;
   verified_at: string | Date | null;
   verification_method: AttendanceVerificationMethod | null;
@@ -77,6 +79,8 @@ export interface VerificationProofConsumptionResult {
 
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
 const PROOF_TTL_MS = 3 * 60 * 1000;
+const ENROLLMENT_TTL_MS = 30 * 60 * 1000;
+const MAX_ACTIVE_WEB_PASSKEYS = 2;
 
 const DEFAULT_ALLOWED_ORIGINS = [
   'https://avinyahrms.duckdns.org',
@@ -108,6 +112,8 @@ export class AttendanceVerificationService {
     private readonly userRepo: Repository<User>,
     @InjectRepository(AttendanceBiometricException)
     private readonly exceptionRepo: Repository<AttendanceBiometricException>,
+    @InjectRepository(AttendancePasskeyEnrollmentRequest)
+    private readonly enrollmentRepo: Repository<AttendancePasskeyEnrollmentRequest>,
   ) {}
 
   /**
@@ -281,9 +287,9 @@ export class AttendanceVerificationService {
     const allowed = roles.some((role) =>
       ['ADMIN', 'HR', 'ORG_ADMIN', 'SUPERADMIN', 'SUPER_ADMIN'].includes(role),
     );
-    if (!allowed) {
+    if (!allowed || !actor.organizationId) {
       throw new ForbiddenException(
-        'Only HR or Admin users can manage biometric attendance exceptions',
+        'Only HR or Admin users can manage biometric attendance security',
       );
     }
   }
@@ -395,6 +401,8 @@ export class AttendanceVerificationService {
       webauthn: {
         currentRpId,
         hasActiveCredential: usableWebauthnCreds.length > 0,
+        maxActiveCredentials: MAX_ACTIVE_WEB_PASSKEYS,
+        activeCredentialCount: webauthnCredsAll.length,
         credentials: webauthnCredsAll,
       },
       nativeBiometric: {
@@ -738,12 +746,159 @@ export class AttendanceVerificationService {
   // WebAuthn (Mobile PWA) Registration & Authentication
   // ───────────────────────────────────────────────────────────────────────────
 
+  private async assertPasskeyCapacity(actor: AuthenticatedAttendanceActor, repo = this.credentialRepo) {
+    const count = await repo.count({ where: {
+      organizationId: actor.organizationId, userId: actor.userId,
+      credentialType: 'WEBAUTHN', isRevoked: false,
+    } });
+    if (count >= MAX_ACTIVE_WEB_PASSKEYS) {
+      throw new ForbiddenException('Two active passkeys are already registered. Ask HR/Admin to revoke an unused passkey before adding another.');
+    }
+  }
+
+  private enrollmentView(row: AttendancePasskeyEnrollmentRequest, fp?: string) {
+    return {
+      id: row.id, userId: row.userId, rpId: row.rpId, deviceLabel: row.deviceLabel,
+      status: row.expiresAt <= new Date() && ['PENDING', 'APPROVED'].includes(row.status) ? 'EXPIRED' : row.status,
+      isCurrentSession: fp ? row.sessionFingerprint === fp : undefined,
+      approvedAt: row.approvedAt, approvalMethod: row.approvalMethod,
+      expiresAt: row.expiresAt, createdAt: row.createdAt,
+    };
+  }
+
+  private async requireEnrollment(
+    actor: AuthenticatedAttendanceActor,
+    id: string,
+    status: 'PENDING' | 'APPROVED',
+    rpID?: string,
+    fp?: string,
+    repo = this.enrollmentRepo,
+  ) {
+    if (!id) throw new ForbiddenException('An approved passkey enrollment request is required.');
+    const row = await repo.findOne({ where: { id, organizationId: actor.organizationId, userId: actor.userId } });
+    if (!row || row.status !== status || row.expiresAt <= new Date() ||
+        (rpID && row.rpId !== rpID) || (fp && row.sessionFingerprint !== fp)) {
+      throw new ForbiddenException('Passkey enrollment request is not valid for this session, domain or approval state.');
+    }
+    return row;
+  }
+
+  async listMyPasskeyEnrollmentRequests(actor: AuthenticatedAttendanceActor, fp: string) {
+    const rows = await this.enrollmentRepo.find({
+      where: { organizationId: actor.organizationId, userId: actor.userId, status: In(['PENDING', 'APPROVED']), expiresAt: MoreThan(new Date()) },
+      order: { createdAt: 'DESC' }, take: 20,
+    });
+    return rows.map((row) => this.enrollmentView(row, fp));
+  }
+
+  private async employeeNames(organizationId: string, userIds: string[]) {
+    if (!userIds.length) return new Map<string, string>();
+    const users = await this.userRepo.find({
+      where: { organizationId, id: In([...new Set(userIds)]) },
+      select: ['id', 'firstName', 'lastName', 'userName'],
+    });
+    return new Map(users.map((u) => [u.id, [u.firstName, u.lastName].filter(Boolean).join(' ') || u.userName || u.id]));
+  }
+
+  async listAdminPasskeyEnrollmentRequests(actor: AuthenticatedAttendanceActor) {
+    this.assertAdminOrHrActor(actor);
+    const rows = await this.enrollmentRepo.find({
+      where: { organizationId: actor.organizationId, status: 'PENDING', expiresAt: MoreThan(new Date()) },
+      order: { createdAt: 'DESC' }, take: 100,
+    });
+    const names = await this.employeeNames(actor.organizationId, rows.map((row) => row.userId));
+    return rows.map((row) => ({ ...this.enrollmentView(row), employeeName: names.get(row.userId) || row.userId }));
+  }
+
+  async listAdminPasskeyCredentials(actor: AuthenticatedAttendanceActor, page: number) {
+    this.assertAdminOrHrActor(actor);
+    const safePage = Math.max(1, Math.min(10000, Number.isFinite(page) ? Math.floor(page) : 1));
+    const [rows, total] = await this.credentialRepo.findAndCount({
+      where: { organizationId: actor.organizationId, credentialType: 'WEBAUTHN', isRevoked: false },
+      order: { createdAt: 'DESC' }, skip: (safePage - 1) * 50, take: 50,
+    });
+    const names = await this.employeeNames(actor.organizationId, rows.map((row) => row.userId));
+    return { total, page: safePage, credentials: rows.map((c) => ({
+      id: c.id, userId: c.userId, employeeName: names.get(c.userId) || c.userId,
+      deviceLabel: c.deviceLabel, rpId: c.rpId, backedUp: c.backedUp,
+      createdAt: c.createdAt, lastUsedAt: c.lastUsedAt,
+    })) };
+  }
+
+  async reviewPasskeyEnrollmentRequest(actor: AuthenticatedAttendanceActor, requestId: string, approve: boolean) {
+    this.assertAdminOrHrActor(actor);
+    const request = await this.enrollmentRepo.findOne({ where: {
+      id: requestId, organizationId: actor.organizationId, status: 'PENDING',
+      expiresAt: MoreThan(new Date()),
+    } });
+    if (!request) throw new NotFoundException('Pending passkey enrollment request not found.');
+    if (request.userId === actor.userId) throw new ForbiddenException('An admin cannot approve their own enrollment request.');
+    if (approve) {
+      const employee = await this.userRepo.findOne({ where: { id: request.userId, organizationId: actor.organizationId, isActive: true } });
+      if (!employee) throw new ForbiddenException('Employee account is not active.');
+      await this.assertPasskeyCapacity({ userId: request.userId, organizationId: request.organizationId });
+    }
+    const result = await this.enrollmentRepo.update(
+      { id: request.id, organizationId: actor.organizationId, status: 'PENDING', expiresAt: MoreThan(new Date()) },
+      { status: approve ? 'APPROVED' : 'REJECTED', approvedBy: actor.userId, approvalMethod: 'ADMIN', approvedAt: new Date() },
+    );
+    if (result.affected !== 1) throw new BadRequestException('Enrollment request was already reviewed or expired.');
+    return { approved: approve, id: request.id };
+  }
+
+  async generatePasskeyApprovalOptions(actor: AuthenticatedAttendanceActor, fp: string, requestId: string, req?: Request) {
+    const { rpID } = this.resolveWebAuthnRpAndOrigin(req);
+    const request = await this.requireEnrollment(actor, requestId, 'PENDING', rpID);
+    await this.assertPasskeyCapacity(actor);
+    const creds = (await this.credentialRepo.find({ where: {
+      organizationId: actor.organizationId, userId: actor.userId, credentialType: 'WEBAUTHN', rpId: rpID, isRevoked: false,
+    } })).filter((c) => this.isUsablePlatformCredential(c));
+    if (!creds.length) throw new ForbiddenException('No existing passkey is available for approval on this domain. Ask HR/Admin to approve.');
+    const options = await generateAuthenticationOptions({
+      rpID, timeout: CHALLENGE_TTL_MS, userVerification: 'required',
+      allowCredentials: creds.map((c) => ({ id: c.credentialId, transports: ['internal'] as AuthenticatorTransport[] })),
+    });
+    const row = await this.challengeRepo.save(this.challengeRepo.create({
+      organizationId: actor.organizationId, userId: actor.userId, sessionFingerprint: fp,
+      purpose: 'WEBAUTHN_ENROLLMENT_APPROVAL', action: 'register',
+      enrollmentRequestId: request.id, challenge: options.challenge,
+      expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
+    }));
+    return { challengeId: row.id, options: { ...options, hints: ['client-device' as const] } };
+  }
+
+  async verifyPasskeyEnrollmentApproval(
+    actor: AuthenticatedAttendanceActor, fp: string, requestId: string,
+    dto: { challengeId: string; response: AuthenticationResponseJSON }, req?: Request,
+  ) {
+    const { origin, rpID } = this.resolveWebAuthnRpAndOrigin(req);
+    const challenge = await this.consumeChallengeAtomically({
+      challengeId: dto.challengeId, organizationId: actor.organizationId, userId: actor.userId,
+      sessionFingerprint: fp, purpose: 'WEBAUTHN_ENROLLMENT_APPROVAL',
+    });
+    if (challenge.enrollmentRequestId !== requestId) throw new ForbiddenException('Approval challenge belongs to a different enrollment request.');
+    const request = await this.requireEnrollment(actor, requestId, 'PENDING', rpID);
+    await this.assertPasskeyCapacity(actor);
+    const credential = await this.verifyExistingWebAuthnAssertion(actor, challenge, dto.response, origin, rpID);
+    const result = await this.enrollmentRepo.update(
+      { id: request.id, organizationId: actor.organizationId, userId: actor.userId, status: 'PENDING', expiresAt: MoreThan(new Date()) },
+      { status: 'APPROVED', approvedBy: actor.userId, approvalMethod: 'EXISTING_PASSKEY', approvedAt: new Date() },
+    );
+    if (result.affected !== 1) throw new BadRequestException('Enrollment request was already reviewed or expired.');
+    // Audit the authenticator used for approval; this is NOT an attendance proof.
+    await this.challengeRepo.update(challenge.id, { verifiedAt: new Date(), credentialId: credential.credentialId });
+    return { approved: true, id: request.id };
+  }
+
   async generateWebAuthnRegistrationOptions(
     actor: AuthenticatedAttendanceActor,
     sessionFingerprint: string,
     req?: Request,
+    enrollmentRequestId?: string,
   ) {
     const { rpID, rpName } = this.resolveWebAuthnRpAndOrigin(req);
+    const enrollment = await this.requireEnrollment(actor, enrollmentRequestId ?? '', 'APPROVED', rpID, sessionFingerprint);
+    await this.assertPasskeyCapacity(actor);
 
     const existingCreds = await this.credentialRepo.find({
       where: {
@@ -789,6 +944,7 @@ export class AttendanceVerificationService {
       sessionFingerprint,
       purpose: 'WEBAUTHN_REGISTRATION',
       action: 'register',
+      enrollmentRequestId: enrollment.id,
       challenge: options.challenge,
       expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
     });
@@ -819,6 +975,7 @@ export class AttendanceVerificationService {
       sessionFingerprint,
       purpose: 'WEBAUTHN_REGISTRATION',
     });
+    await this.requireEnrollment(actor, challengeRow.enrollmentRequestId ?? '', 'APPROVED', rpID, sessionFingerprint);
 
     let verification: VerifiedRegistrationResponse;
     try {
@@ -866,77 +1023,91 @@ export class AttendanceVerificationService {
     }
     const storedPlatformTransports: AuthenticatorTransport[] = ['internal'];
 
-    const existing = await this.credentialRepo.findOne({
-      where: {
-        credentialType: 'WEBAUTHN',
-        credentialId: registrationInfo.credential.id,
-      },
-    });
-
-    if (
-      existing &&
-      (existing.userId !== actor.userId ||
-        existing.organizationId !== actor.organizationId)
-    ) {
-      throw new ForbiddenException(
-        'This passkey credential is already registered to another user',
-      );
-    }
-
-    const publicKeyBase64Url = Buffer.from(
-      registrationInfo.credential.publicKey,
-    ).toString('base64url');
-
-    const credEntity = existing
-      ? Object.assign(existing, {
-          publicKey: publicKeyBase64Url,
-          counter: registrationInfo.credential.counter,
-          transports: storedPlatformTransports,
-          deviceType: registrationInfo.credentialDeviceType,
-          backedUp: registrationInfo.credentialBackedUp,
-          aaguid: registrationInfo.aaguid,
-          rpId: rpID,
-          attestationStatus: 'WEBAUTHN_VERIFIED' as const,
-          securityLevel: 'WEBAUTHN_PLATFORM' as const,
-          deviceLabel:
-            dto.deviceLabel || existing.deviceLabel || 'Mobile Browser Passkey',
-          isRevoked: false,
-          revokedAt: null,
-          revokedReason: null,
-        })
-      : this.credentialRepo.create({
-          organizationId: actor.organizationId,
-          userId: actor.userId,
+    return this.credentialRepo.manager.transaction(async (manager) => {
+      const user = await manager.getRepository(User).findOne({
+        where: { id: actor.userId, organizationId: actor.organizationId, isActive: true },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user) throw new ForbiddenException('Employee account is not active.');
+      const requests = manager.getRepository(AttendancePasskeyEnrollmentRequest);
+      const credentials = manager.getRepository(AttendanceAuthCredential);
+      const enrollment = await this.requireEnrollment(actor, challengeRow.enrollmentRequestId ?? '', 'APPROVED', rpID, sessionFingerprint, requests);
+      await this.assertPasskeyCapacity(actor, credentials);
+      const existing = await credentials.findOne({
+        where: {
           credentialType: 'WEBAUTHN',
           credentialId: registrationInfo.credential.id,
-          publicKey: publicKeyBase64Url,
-          counter: registrationInfo.credential.counter,
-          transports: storedPlatformTransports,
-          deviceType: registrationInfo.credentialDeviceType,
-          backedUp: registrationInfo.credentialBackedUp,
-          aaguid: registrationInfo.aaguid,
-          rpId: rpID,
-          attestationStatus: 'WEBAUTHN_VERIFIED',
-          securityLevel: 'WEBAUTHN_PLATFORM',
-          deviceLabel: dto.deviceLabel || 'Mobile Browser Passkey',
-          isRevoked: false,
-        });
+        },
+      });
 
-    const saved = await this.credentialRepo.save(credEntity);
+      if (
+        existing &&
+        (existing.userId !== actor.userId ||
+          existing.organizationId !== actor.organizationId)
+      ) {
+        throw new ForbiddenException(
+          'This passkey credential is already registered to another user',
+        );
+      }
 
-    return {
-      verified: true,
-      credential: {
-        id: saved.id,
-        credentialId: saved.credentialId,
-        deviceLabel: saved.deviceLabel,
-        deviceType: saved.deviceType,
-        backedUp: saved.backedUp,
-        isSyncedPasskey: Boolean(saved.backedUp),
-        rpId: saved.rpId,
-        createdAt: saved.createdAt,
-      },
-    };
+      const publicKeyBase64Url = Buffer.from(
+        registrationInfo.credential.publicKey,
+      ).toString('base64url');
+
+      const credEntity = existing
+        ? Object.assign(existing, {
+            publicKey: publicKeyBase64Url,
+            counter: registrationInfo.credential.counter,
+            transports: storedPlatformTransports,
+            deviceType: registrationInfo.credentialDeviceType,
+            backedUp: registrationInfo.credentialBackedUp,
+            aaguid: registrationInfo.aaguid,
+            rpId: rpID,
+            attestationStatus: 'WEBAUTHN_VERIFIED' as const,
+            securityLevel: 'WEBAUTHN_PLATFORM' as const,
+            deviceLabel:
+              enrollment.deviceLabel || existing.deviceLabel || 'Mobile Browser Passkey',
+            isRevoked: false,
+            revokedAt: null,
+            revokedReason: null,
+          })
+        : credentials.create({
+            organizationId: actor.organizationId,
+            userId: actor.userId,
+            credentialType: 'WEBAUTHN',
+            credentialId: registrationInfo.credential.id,
+            publicKey: publicKeyBase64Url,
+            counter: registrationInfo.credential.counter,
+            transports: storedPlatformTransports,
+            deviceType: registrationInfo.credentialDeviceType,
+            backedUp: registrationInfo.credentialBackedUp,
+            aaguid: registrationInfo.aaguid,
+            rpId: rpID,
+            attestationStatus: 'WEBAUTHN_VERIFIED',
+            securityLevel: 'WEBAUTHN_PLATFORM',
+            deviceLabel: enrollment.deviceLabel || 'Mobile Browser Passkey',
+            isRevoked: false,
+          });
+
+      const saved = await credentials.save(credEntity);
+      enrollment.status = 'COMPLETED';
+      enrollment.completedAt = new Date();
+      await requests.save(enrollment);
+
+      return {
+        verified: true,
+        credential: {
+          id: saved.id,
+          credentialId: saved.credentialId,
+          deviceLabel: saved.deviceLabel,
+          deviceType: saved.deviceType,
+          backedUp: saved.backedUp,
+          isSyncedPasskey: Boolean(saved.backedUp),
+          rpId: saved.rpId,
+          createdAt: saved.createdAt,
+        },
+      };
+    });
   }
 
   async generateWebAuthnAuthenticationOptions(
@@ -1018,18 +1189,33 @@ export class AttendanceVerificationService {
       purpose: 'WEBAUTHN_ATTENDANCE',
     });
 
+    const cred = await this.verifyExistingWebAuthnAssertion(actor, challengeRow, dto.response, origin, rpID);
+    const now = new Date();
+
+    return this.issueProofToken(
+      challengeRow.id,
+      'WEBAUTHN_USER_VERIFICATION',
+      cred.credentialId,
+      now,
+    );
+  }
+
+  private async verifyExistingWebAuthnAssertion(
+    actor: AuthenticatedAttendanceActor, challengeRow: AttendanceVerificationChallenge,
+    response: AuthenticationResponseJSON, origin: string, rpID: string,
+  ) {
     const cred = await this.credentialRepo.findOne({
       where: {
         organizationId: actor.organizationId,
         userId: actor.userId,
         credentialType: 'WEBAUTHN',
         rpId: rpID,
-        credentialId: dto.response.id,
+        credentialId: response.id,
         isRevoked: false,
       },
     });
 
-    if (!cred) {
+    if (!cred || !this.isUsablePlatformCredential(cred)) {
       throw new ForbiddenException(
         'Registered WebAuthn credential not found for this domain or has been revoked',
       );
@@ -1038,7 +1224,7 @@ export class AttendanceVerificationService {
     let verification: VerifiedAuthenticationResponse;
     try {
       verification = await verifyAuthenticationResponse({
-        response: dto.response,
+        response: response,
         expectedChallenge: challengeRow.challenge,
         expectedOrigin: origin,
         expectedRPID: rpID,
@@ -1081,12 +1267,7 @@ export class AttendanceVerificationService {
       lastUsedAt: now,
     });
 
-    return this.issueProofToken(
-      challengeRow.id,
-      'WEBAUTHN_USER_VERIFICATION',
-      cred.credentialId,
-      now,
-    );
+    return cred;
   }
 
   async revokeWebAuthnCredential(
@@ -1094,11 +1275,11 @@ export class AttendanceVerificationService {
     credentialRecordId: string,
     reason?: string,
   ) {
+    this.assertAdminOrHrActor(actor);
     const cred = await this.credentialRepo.findOne({
       where: {
         id: credentialRecordId,
         organizationId: actor.organizationId,
-        userId: actor.userId,
         credentialType: 'WEBAUTHN',
       },
     });
@@ -1110,7 +1291,7 @@ export class AttendanceVerificationService {
     }
     cred.isRevoked = true;
     cred.revokedAt = new Date();
-    cred.revokedReason = reason || 'Revoked by user';
+    cred.revokedReason = reason || 'Revoked by HR/Admin: ' + actor.userId;
     await this.credentialRepo.save(cred);
     return { revoked: true, id: cred.id };
   }
@@ -1118,14 +1299,14 @@ export class AttendanceVerificationService {
   /**
    * Controlled passkey recovery when an employee's registered WebAuthn
    * credential becomes unavailable (e.g. device replaced or passkeys cleared).
-   * Requires verifying the employee's current account password before issuing
-   * fresh registration options. Existing credentials remain valid until the
-   * employee explicitly revokes them; cancelling setup must not lock out other devices.
+   * A correct password permits only a pending enrollment request. Approval by
+   * HR/Admin or an existing passkey is required before registration options.
+   * Existing credentials remain valid unless individually revoked by HR/Admin.
    */
   async recoverWebAuthnCredentials(
     actor: AuthenticatedAttendanceActor,
     sessionFingerprint: string,
-    dto: { currentPassword: string; reason?: string },
+    dto: { currentPassword: string; reason?: string; deviceLabel?: string },
     req?: Request,
   ) {
     const user = await this.userRepo.findOne({
@@ -1153,17 +1334,19 @@ export class AttendanceVerificationService {
       throw new ForbiddenException('Incorrect account password');
     }
 
-    const registration = await this.generateWebAuthnRegistrationOptions(
-      actor,
-      sessionFingerprint,
-      req,
-    );
-
-    return {
-      recovered: true,
-      revokedCount: 0,
-      ...registration,
-    };
+    const { rpID } = this.resolveWebAuthnRpAndOrigin(req);
+    await this.assertPasskeyCapacity(actor);
+    const existing = await this.enrollmentRepo.findOne({
+      where: { organizationId: actor.organizationId, userId: actor.userId, sessionFingerprint, rpId: rpID,
+        status: In(['PENDING', 'APPROVED']), expiresAt: MoreThan(new Date()) },
+      order: { createdAt: 'DESC' },
+    });
+    const row = existing ?? await this.enrollmentRepo.save(this.enrollmentRepo.create({
+      organizationId: actor.organizationId, userId: actor.userId, sessionFingerprint, rpId: rpID,
+      deviceLabel: dto.deviceLabel?.trim() || 'Mobile Browser Passkey', status: 'PENDING',
+      expiresAt: new Date(Date.now() + ENROLLMENT_TTL_MS),
+    }));
+    return { request: this.enrollmentView(row, sessionFingerprint), revokedCount: 0 };
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -1236,6 +1419,7 @@ export class AttendanceVerificationService {
       action: rawRow.action,
       challenge: rawRow.challenge,
       expiresAt: new Date(rawRow.expires_at),
+      enrollmentRequestId: rawRow.enrollment_request_id ?? null,
       consumedAt: rawRow.consumed_at ? new Date(rawRow.consumed_at) : null,
       verifiedAt: rawRow.verified_at ? new Date(rawRow.verified_at) : null,
       verificationMethod: rawRow.verification_method,

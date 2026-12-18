@@ -15,6 +15,7 @@ describe('AttendanceVerificationService', () => {
   let settingsRepo: any;
   let userRepo: any;
   let exceptionRepo: any;
+  let enrollmentRepo: any;
 
   const actor = {
     userId: '11111111-1111-4111-8111-111111111111',
@@ -42,6 +43,7 @@ describe('AttendanceVerificationService', () => {
   beforeEach(() => {
     credentialRepo = {
       find: jest.fn().mockResolvedValue([]),
+      count: jest.fn().mockResolvedValue(0),
       findOne: jest.fn().mockResolvedValue(null),
       create: jest.fn((v) => ({ id: 'cred-uuid-1', ...v })),
       save: jest.fn(async (v) => ({ id: 'cred-uuid-1', createdAt: new Date(), ...v })),
@@ -69,12 +71,20 @@ describe('AttendanceVerificationService', () => {
       createQueryBuilder: jest.fn(() => createMockQueryBuilder(null, 0)),
     };
 
+    enrollmentRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+      find: jest.fn().mockResolvedValue([]),
+      create: jest.fn((value) => value),
+      save: jest.fn(async (value) => ({ id: 'enrollment-1', createdAt: new Date(), ...value })),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
     service = new AttendanceVerificationService(
       credentialRepo,
       challengeRepo,
       settingsRepo,
       userRepo,
       exceptionRepo,
+      enrollmentRepo,
     );
   });
 
@@ -394,6 +404,14 @@ describe('AttendanceVerificationService', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
+  it('requires a real bearer or cookie session for controlled enrollment', () => {
+    expect(() => service.extractSessionFingerprint({ headers: {} } as any)).toThrow(UnauthorizedException);
+    const android = service.extractSessionFingerprint({ headers: { authorization: 'Bearer android-session' } } as any);
+    const iphone = service.extractSessionFingerprint({ headers: { authorization: 'Bearer iphone-session' } } as any);
+    expect(android).not.toEqual(iphone);
+    expect(service.extractSessionFingerprint({ headers: {}, cookies: { token: 'android-session' } } as any)).toEqual(android);
+  });
+
   it('enforces HTTPS and allowed origin validation for WebAuthn', () => {
     expect(
       service.resolveWebAuthnRpAndOrigin({
@@ -437,10 +455,15 @@ describe('AttendanceVerificationService', () => {
   });
 
   it('generates platform-only registration options with required residentKey and client-device hints for authentication', async () => {
+    enrollmentRepo.findOne.mockResolvedValue({
+      id: 'enrollment-1', status: 'APPROVED', rpId: 'avinya-hrms.vercel.app', sessionFingerprint: 'fp-1',
+      expiresAt: new Date(Date.now() + 60000),
+    });
     const regOpts = await service.generateWebAuthnRegistrationOptions(
       actor,
       'fp-1',
       { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any,
+      'enrollment-1',
     );
 
     expect(regOpts.options.rp.id).toBe('avinya-hrms.vercel.app');
@@ -523,11 +546,76 @@ describe('AttendanceVerificationService', () => {
       { headers: { origin: 'https://avinyahrms.duckdns.org' } } as any,
     );
 
-    expect(res.recovered).toBe(true);
+    expect(res.request.status).toBe('PENDING');
     expect(res.revokedCount).toBe(0);
     expect(credentialRepo.createQueryBuilder).not.toHaveBeenCalled();
-    expect(res.challengeId).toBeTruthy();
-    expect(res.options.challenge).toBeTruthy();
+    expect(challengeRepo.save).not.toHaveBeenCalled();
+    expect(res.request.id).toBeTruthy();
+  });
+
+  it('blocks direct or unapproved registration and enforces the two-passkey limit', async () => {
+    const req = { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any;
+    await expect(service.generateWebAuthnRegistrationOptions(actor, 'fp-1', req)).rejects.toThrow(ForbiddenException);
+    enrollmentRepo.findOne.mockResolvedValue({ id: 'req-1', status: 'PENDING', sessionFingerprint: 'fp-1', rpId: 'avinya-hrms.vercel.app', expiresAt: new Date(Date.now() + 60000) });
+    await expect(service.generateWebAuthnRegistrationOptions(actor, 'fp-1', req, 'req-1')).rejects.toThrow(ForbiddenException);
+    enrollmentRepo.findOne.mockResolvedValue({ id: 'req-1', status: 'APPROVED', sessionFingerprint: 'other-session', rpId: 'avinya-hrms.vercel.app', expiresAt: new Date(Date.now() + 60000) });
+    await expect(service.generateWebAuthnRegistrationOptions(actor, 'fp-1', req, 'req-1')).rejects.toThrow(ForbiddenException);
+    enrollmentRepo.findOne.mockResolvedValue({ id: 'req-1', status: 'APPROVED', sessionFingerprint: 'fp-1', rpId: 'avinya-hrms.vercel.app', expiresAt: new Date(Date.now() + 60000) });
+    credentialRepo.count.mockResolvedValue(2);
+    await expect(service.generateWebAuthnRegistrationOptions(actor, 'fp-1', req, 'req-1')).rejects.toThrow(ForbiddenException);
+    expect(challengeRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('denies employee credential revocation and admin approval without an admin role', async () => {
+    await expect(service.revokeWebAuthnCredential(actor, 'cred-uuid-1')).rejects.toThrow(ForbiddenException);
+    await expect(service.reviewPasskeyEnrollmentRequest(actor, 'req-1', true)).rejects.toThrow(ForbiddenException);
+    expect(credentialRepo.save).not.toHaveBeenCalled();
+    expect(enrollmentRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('permits only authorized tenant admins to approve a pending request, not their own', async () => {
+    const admin = { ...actor, userId: '33333333-3333-4333-8333-333333333333', roles: [{ roleName: 'ADMIN' }] } as any;
+    const pending = { id: 'req-1', userId: actor.userId, organizationId: actor.organizationId, status: 'PENDING', expiresAt: new Date(Date.now() + 60000) };
+    enrollmentRepo.findOne.mockResolvedValue(pending);
+    userRepo.findOne.mockResolvedValue({ id: actor.userId, isActive: true });
+    expect(await service.reviewPasskeyEnrollmentRequest(admin, 'req-1', true)).toEqual({ approved: true, id: 'req-1' });
+    expect(enrollmentRepo.findOne).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: actor.organizationId, status: 'PENDING' }) }));
+    expect(enrollmentRepo.update).toHaveBeenCalledWith(expect.objectContaining({ organizationId: actor.organizationId, status: 'PENDING' }), expect.objectContaining({ status: 'APPROVED', approvedBy: admin.userId }));
+    await expect(service.reviewPasskeyEnrollmentRequest({ ...actor, roles: [{ roleName: 'ADMIN' }] } as any, 'req-1', true)).rejects.toThrow(ForbiddenException);
+    enrollmentRepo.update.mockResolvedValue({ affected: 0 });
+    await expect(service.reviewPasskeyEnrollmentRequest(admin, 'req-1', true)).rejects.toThrow(BadRequestException);
+  });
+
+  it('issues a dedicated approval challenge only when a usable existing credential is available', async () => {
+    const req = { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any;
+    enrollmentRepo.findOne.mockResolvedValue({ id: 'req-1', status: 'PENDING', rpId: 'avinya-hrms.vercel.app', expiresAt: new Date(Date.now() + 60000) });
+    await expect(service.generatePasskeyApprovalOptions(actor, 'old-phone', 'req-1', req)).rejects.toThrow(ForbiddenException);
+    credentialRepo.find.mockResolvedValue([{ credentialId: 'YWJj', credentialType: 'WEBAUTHN', isRevoked: false, transports: ['internal'] }]);
+    const result = await service.generatePasskeyApprovalOptions(actor, 'old-phone', 'req-1', req);
+    expect(result.options.userVerification).toBe('required');
+    expect(result.options.allowCredentials).toEqual([expect.objectContaining({ id: 'YWJj' })]);
+    expect(challengeRepo.save).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'WEBAUTHN_ENROLLMENT_APPROVAL', action: 'register', enrollmentRequestId: 'req-1', sessionFingerprint: 'old-phone' }));
+  });
+
+  it('does not accept an approval challenge for a different enrollment request', async () => {
+    const req = { headers: { origin: 'https://avinya-hrms.vercel.app' } } as any;
+    const challenge = createMockQueryBuilder({
+      id: 'approval-1', organization_id: actor.organizationId, user_id: actor.userId, session_fingerprint: 'old-phone',
+      purpose: 'WEBAUTHN_ENROLLMENT_APPROVAL', action: 'register', challenge: 'challenge', enrollment_request_id: 'req-1',
+      expires_at: new Date(Date.now() + 60000).toISOString(), consumed_at: new Date().toISOString(), created_at: new Date().toISOString(),
+    });
+    challengeRepo.createQueryBuilder.mockReturnValue(challenge);
+    await expect(service.verifyPasskeyEnrollmentApproval(actor, 'old-phone', 'req-2', { challengeId: 'approval-1', response: { id: 'YWJj' } as any }, req)).rejects.toThrow(ForbiddenException);
+    expect(enrollmentRepo.update).not.toHaveBeenCalled();
+  });
+
+  it('revokes a single tenant-scoped credential without changing other credentials', async () => {
+    const admin = { ...actor, roles: [{ roleName: 'HR' }] } as any;
+    credentialRepo.findOne.mockResolvedValue({ id: 'cred-1', userId: actor.userId, organizationId: actor.organizationId, isRevoked: false, credentialType: 'WEBAUTHN' });
+    expect(await service.revokeWebAuthnCredential(admin, 'cred-1')).toEqual({ revoked: true, id: 'cred-1' });
+    expect(credentialRepo.findOne).toHaveBeenCalledWith({ where: { id: 'cred-1', organizationId: actor.organizationId, credentialType: 'WEBAUTHN' } });
+    expect(credentialRepo.save).toHaveBeenCalledTimes(1);
+    expect(credentialRepo.save).toHaveBeenCalledWith(expect.objectContaining({ id: 'cred-1', isRevoked: true }));
   });
 
   it('scopes WebAuthn credentials by RP domain and surfaces synced passkey state', async () => {
