@@ -432,16 +432,34 @@ export class AuthService {
     }
 
     const otp = String(randomInt(100000, 1000000));
-    user.superadminOtpHash = await bcrypt.hash(otp, 12);
+    const otpHash = await bcrypt.hash(otp, 12);
+    user.superadminOtpHash = otpHash;
     user.superadminOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
     user.superadminOtpAttempts = 0;
     await this.userRepository.save(user);
 
-    await this.mailService.sendSuperadminLoginOtp({
-      email: user.email,
-      otp,
-      expiresInMinutes: 10,
-    });
+    try {
+      await this.mailService.sendSuperadminLoginOtp({
+        email: user.email,
+        otp,
+        expiresInMinutes: 10,
+      });
+    } catch (error) {
+      this.logger.error(
+        `Super admin login OTP delivery failed: ${error instanceof Error ? error.message : 'Unknown mail error'}`,
+      );
+      await this.userRepository.update(
+        { id: user.id, superadminOtpHash: otpHash },
+        {
+          superadminOtpHash: null,
+          superadminOtpExpiresAt: null,
+          superadminOtpAttempts: 0,
+        },
+      );
+      throw new ServiceUnavailableException(
+        'Unable to send the Super Admin sign-in code. Please try again.',
+      );
+    }
 
     return { message: 'OTP sent to the super admin email' };
   }
@@ -511,6 +529,10 @@ export class AuthService {
   async sendPasswordResetOtp(identifier: string) {
     const normalizedIdentifier = identifier.trim().toLowerCase();
     const target = await this.findPasswordResetTarget(normalizedIdentifier);
+    const response = {
+      message:
+        'If this account supports password reset, an OTP has been sent to its registered email.',
+    };
 
     if (target) {
       const { user, otpEmail } = target;
@@ -521,10 +543,7 @@ export class AuthService {
           user.passwordResetOtpExpiresAt.getTime() - 10 * 60 * 1000;
         if (Date.now() - otpIssuedAt < 60 * 1000) {
           // Still return generic message — don't reveal account existence
-          return {
-            message:
-              'If an account exists for this identifier, an OTP has been sent to the registered email.',
-          };
+          return response;
         }
       }
 
@@ -562,10 +581,7 @@ export class AuthService {
 
     // Always return the same message so the endpoint cannot be used to
     // enumerate accounts.
-    return {
-      message:
-        'If an account exists for this identifier, an OTP has been sent to the registered email.',
-    };
+    return response;
   }
 
   async resetCredentials(dto: ResetPasswordDto) {
@@ -643,10 +659,10 @@ export class AuthService {
       .getOne();
 
     if (activeUser) {
-      return {
-        user: activeUser,
-        otpEmail: this.getResetOtpEmail(activeUser, identifier),
-      };
+      return this.getEligiblePasswordResetTarget(
+        activeUser,
+        this.getResetOtpEmail(activeUser, identifier),
+      );
     }
 
     const organization = await this.organizationRepository
@@ -666,13 +682,26 @@ export class AuthService {
         identifier,
       );
 
-      return {
-        user: adminUser,
-        otpEmail: this.getOrganizationResetEmail(organization, identifier),
-      };
+      return this.getEligiblePasswordResetTarget(
+        adminUser,
+        this.getOrganizationResetEmail(organization, identifier),
+      );
     }
 
     return null;
+  }
+
+  private async getEligiblePasswordResetTarget(
+    user: User,
+    otpEmail: string,
+  ): Promise<PasswordResetTarget | null> {
+    const isSuperadmin = await this.userRoleRepository.existsBy({
+      user: { id: user.id },
+      role: { roleName: 'SUPERADMIN' },
+      isActive: true,
+    });
+
+    return isSuperadmin ? null : { user, otpEmail };
   }
 
   private getResetOtpEmail(user: User, identifier: string): string {
