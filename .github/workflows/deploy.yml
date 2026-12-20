@@ -19,8 +19,12 @@ jobs:
           ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
 
       - name: Deploy to EC2
+        env:
+          SUPERADMIN_EMAIL: ${{ secrets.SUPERADMIN_EMAIL }}
         run: |
-          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }} << 'EOF'
+          {
+            printf 'deploy_superadmin_email=%q\n' "$SUPERADMIN_EMAIL"
+            cat << 'EOF'
             set -e
             cd ~/avinya_hrms_backend
             git fetch origin main
@@ -32,5 +36,24 @@ jobs:
             npm run repair:assign-work-schema
             npm run check:assign-work-schema
             npm run repair:request-email-schema
+            if [ -n "$deploy_superadmin_email" ]; then
+              export SUPERADMIN_EMAIL="$deploy_superadmin_email"
+            fi
             pm2 restart backend --update-env
+
+            if [ -n "$deploy_superadmin_email" ]; then
+              pm2 jlist | node -e '
+                const processes = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+                const backends = processes.filter(process => process.name === "backend");
+                const matches = backends.length > 0 && backends.every(({ pm2_env }) =>
+                  (pm2_env.SUPERADMIN_EMAIL ?? pm2_env.env?.SUPERADMIN_EMAIL) === process.env.SUPERADMIN_EMAIL
+                );
+                if (!matches) {
+                  console.error("PM2 did not apply the Super Admin email.");
+                  process.exit(1);
+                }
+                console.log("PM2 Super Admin email verified.");
+              '
+            fi
           EOF
+          } | ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }} bash -se
