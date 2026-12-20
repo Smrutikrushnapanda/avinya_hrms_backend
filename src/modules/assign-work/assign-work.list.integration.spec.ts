@@ -261,6 +261,7 @@ integration('Assign Work PostgreSQL + JWT HTTP regression', () => {
             DB_SSL: 'false',
             NODE_ENV: 'production',
             DB_SYNCHRONIZE: 'false',
+            PGOPTIONS: `-c search_path=${schema},pg_catalog`,
           },
           encoding: 'utf8',
           timeout: 45000,

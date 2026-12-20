@@ -14,8 +14,13 @@ async function main(): Promise<void> {
   const runner = dataSource.createQueryRunner();
   try {
     await runner.startTransaction();
-    await verifySchemaTarget(runner);
-    await runner.query('SET LOCAL search_path TO pg_catalog');
+    const schema = await verifySchemaTarget(runner);
+    const quotedSchema = `"${schema.replaceAll('"', '""')}"`;
+    // TypeORM omits the table schema in DDL when it matched the connection's initial schema.
+    await runner.query(
+      "SELECT pg_catalog.set_config('search_path', $1, true)",
+      [`pg_catalog, ${quotedSchema}`],
+    );
     await runner.query("SET LOCAL lock_timeout = '5s'");
     const repairs = [
       [
